@@ -52,6 +52,7 @@ const CATEGORIES = [
   "Blush, Iluminador & Pó",
   "Skincare",
   "Acessórios & Pincéis",
+  "Diversos",
 ];
 
 const PAYMENT_METHODS = [
@@ -60,6 +61,32 @@ const PAYMENT_METHODS = [
   { id: "Débito", label: "Débito", icon: CreditCard },
   { id: "Dinheiro", label: "Dinheiro", icon: Banknote },
 ];
+
+const ORDER_STATUS_OPTIONS = [
+  {
+    id: "pago",
+    label: "Pago",
+    selectClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
+    badgeClass: "bg-emerald-100 text-emerald-700",
+  },
+  {
+    id: "não pago",
+    label: "Não pago",
+    selectClass: "bg-amber-50 text-amber-700 border-amber-200",
+    badgeClass: "bg-amber-100 text-amber-700",
+  },
+  {
+    id: "entregue",
+    label: "Entregue",
+    selectClass: "bg-sky-50 text-sky-700 border-sky-200",
+    badgeClass: "bg-sky-100 text-sky-700",
+  },
+];
+
+const normalizeOrderStatus = (status) => {
+  if (!status || status === "concluido") return "pago";
+  return status;
+};
 
 const formatCurrency = (value) => {
   return new Intl.NumberFormat("pt-BR", {
@@ -184,7 +211,7 @@ export default function App() {
     };
   }, [firebaseReady]);
 
-  // Sincroniza usuário logado com atualizações do banco
+  // Sincroniza usuário logado com atualizações do banco (desloga se desativado ou removido)
   useEffect(() => {
     if (!currentUser || users.length === 0) return;
     const freshUser = users.find((u) => u.id === currentUser.id);
@@ -562,6 +589,12 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
     [users],
   );
 
+  // Quantidade de pedidos ativos no quadro (exclui "entregue")
+  const activeBoardOrdersCount = useMemo(
+    () => orders.filter((o) => normalizeOrderStatus(o.status) !== "entregue").length,
+    [orders],
+  );
+
   // Filtra pedidos concluídos pelo período selecionado no Dashboard
   const filteredOrders = useMemo(() => {
     const now = new Date();
@@ -755,7 +788,7 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
               id: "orders",
               label: "Pedidos",
               icon: ClipboardList,
-              badge: orders.length,
+              badge: activeBoardOrdersCount,
             },
             {
               id: "team",
@@ -1049,7 +1082,9 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
           />
         )}
 
-        {activeTab === "team" && <OwnerTeamTab salespersons={salespersons} />}
+        {activeTab === "team" && (
+          <OwnerTeamTab currentUser={currentUser} salespersons={salespersons} />
+        )}
       </main>
 
       {/* Modal de Produto */}
@@ -1658,13 +1693,63 @@ function ProductFormModal({ product, onClose }) {
    ABA DE PEDIDOS (DONA)
    ============================================================================ */
 function OwnerOrdersTab({ orders, onOpenNewOrder }) {
-  const [statusFilter, setStatusFilter] = useState("all"); // 'all' | 'concluido' | 'cancelado'
+  const [statusFilter, setStatusFilter] = useState("all"); // 'all' | 'pago' | 'não pago' | 'entregue' | 'cancelado'
   const [searchTerm, setSearchTerm] = useState("");
   const [refundingId, setRefundingId] = useState(null);
+  const [updatingStatusId, setUpdatingStatusId] = useState(null);
+  const [statusFeedback, setStatusFeedback] = useState("");
+
+  // Listener de mudança de status do pedido
+  const handleOrderStatusChange = async (order, nextStatus) => {
+    if (!order?.id || order.status === "cancelado") return;
+    setUpdatingStatusId(order.id);
+    setStatusFeedback("");
+
+    try {
+      const updatePayload = {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      };
+      if (nextStatus === "entregue") {
+        updatePayload.deliveredAt = serverTimestamp();
+      }
+
+      await updateDoc(doc(db, "orders", order.id), updatePayload);
+
+      if (nextStatus === "entregue" && statusFilter !== "entregue") {
+        setStatusFeedback(
+          `Pedido #${order.id.slice(-6).toUpperCase()} marcado como entregue e movido para o filtro "Entregue".`,
+        );
+      }
+    } catch (err) {
+      console.error("Erro ao atualizar status do pedido:", err);
+      alert("Não foi possível atualizar o status do pedido.");
+    } finally {
+      setUpdatingStatusId(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!statusFeedback) return;
+    const timer = setTimeout(() => setStatusFeedback(""), 4000);
+    return () => clearTimeout(timer);
+  }, [statusFeedback]);
 
   const filteredOrders = useMemo(() => {
     return orders.filter((o) => {
-      if (statusFilter !== "all" && o.status !== statusFilter) return false;
+      const normalizedStatus = normalizeOrderStatus(o.status);
+
+      // Pedidos "entregue" não aparecem no quadro principal;
+      // só são exibidos quando o filtro "entregue" estiver ativo.
+      if (statusFilter === "entregue") {
+        if (normalizedStatus !== "entregue") return false;
+      } else {
+        if (normalizedStatus === "entregue") return false;
+        if (statusFilter !== "all" && normalizedStatus !== statusFilter) {
+          return false;
+        }
+      }
+
       const q = searchTerm.toLowerCase();
       if (!q) return true;
       return (
@@ -1751,8 +1836,8 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
             Histórico Geral de Pedidos
           </h2>
           <p className="text-xs text-slate-500">
-            Consulte todas as vendas registradas pela equipe ou adicione um novo
-            pedido.
+            Consulte todas as vendas registradas, altere o status ou adicione um
+            novo pedido.
           </p>
         </div>
         <button
@@ -1764,8 +1849,24 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
         </button>
       </div>
 
+      {statusFeedback && (
+        <div className="p-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-xs font-semibold text-sky-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-sky-600 shrink-0" />
+            <span>{statusFeedback}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStatusFeedback("")}
+            className="text-sky-600 hover:text-sky-800 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Filtros */}
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 flex flex-col sm:flex-row gap-3">
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 flex flex-col md:flex-row gap-3">
         <div className="relative flex-1">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
@@ -1776,10 +1877,12 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
             className="w-full pl-10 pr-4 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-rose-500"
           />
         </div>
-        <div className="flex gap-1.5">
+        <div className="flex flex-wrap gap-1.5">
           {[
             { id: "all", label: "Todos" },
-            { id: "concluido", label: "Concluídos" },
+            { id: "pago", label: "Pago" },
+            { id: "não pago", label: "Não pago" },
+            { id: "entregue", label: "Entregue" },
             { id: "cancelado", label: "Cancelados" },
           ].map((s) => (
             <button
@@ -1802,17 +1905,23 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
         <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center">
           <ClipboardList className="w-10 h-10 text-slate-300 mx-auto mb-3" />
           <h3 className="text-base font-bold text-slate-800">
-            Nenhum pedido registrado
+            Nenhum pedido encontrado neste filtro
           </h3>
           <p className="text-xs text-slate-500 mt-1">
-            As vendas feitas pelas vendedoras ou por você aparecerão aqui
-            automaticamente.
+            {statusFilter === "entregue"
+              ? "Nenhum pedido foi marcado como entregue ainda."
+              : "As vendas ativas feitas pelas vendedoras ou por você aparecerão aqui automaticamente."}
           </p>
         </div>
       ) : (
         <div className="space-y-3">
           {filteredOrders.map((order) => {
             const isCanceled = order.status === "cancelado";
+            const currentStatus = normalizeOrderStatus(order.status);
+            const statusMeta =
+              ORDER_STATUS_OPTIONS.find((opt) => opt.id === currentStatus) ||
+              ORDER_STATUS_OPTIONS[0];
+
             return (
               <div
                 key={order.id}
@@ -1841,24 +1950,47 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700">
                       {order.paymentMethod}
                     </span>
+
                     {isCanceled ? (
                       <span className="text-xs font-bold px-2.5 py-1 rounded-lg bg-red-100 text-red-700">
                         Cancelado
                       </span>
                     ) : (
-                      <button
-                        type="button"
-                        disabled={refundingId === order.id}
-                        onClick={() => handleCancelOrder(order)}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-slate-400 hover:text-red-600 cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Estornar</span>
-                      </button>
+                      <>
+                        <select
+                          aria-label="Status do pedido"
+                          disabled={updatingStatusId === order.id}
+                          value={currentStatus}
+                          onChange={(e) =>
+                            handleOrderStatusChange(order, e.target.value)
+                          }
+                          className={`text-xs font-bold px-2.5 py-1 rounded-lg border focus:outline-none cursor-pointer transition ${statusMeta.selectClass}`}
+                        >
+                          {ORDER_STATUS_OPTIONS.map((opt) => (
+                            <option
+                              key={opt.id}
+                              value={opt.id}
+                              className="bg-white text-slate-800"
+                            >
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+
+                        <button
+                          type="button"
+                          disabled={refundingId === order.id}
+                          onClick={() => handleCancelOrder(order)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-slate-400 hover:text-red-600 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Estornar</span>
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -1895,9 +2027,9 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
 }
 
 /* ============================================================================
-   ABA DE EQUIPE / CADASTRO DE FUNCIONÁRIAS (DONA)
+   ABA DE EQUIPE / CADASTRO E REMOÇÃO DE FUNCIONÁRIAS (SOMENTE DONA)
    ============================================================================ */
-function OwnerTeamTab({ salespersons }) {
+function OwnerTeamTab({ currentUser, salespersons }) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
@@ -1905,6 +2037,7 @@ function OwnerTeamTab({ salespersons }) {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState(null);
 
   const handleAddSeller = async (e) => {
     e.preventDefault();
@@ -1949,9 +2082,37 @@ function OwnerTeamTab({ salespersons }) {
   };
 
   const toggleSellerActive = async (seller) => {
+    if (currentUser?.role !== "dona") return;
     await updateDoc(doc(db, "users", seller.id), {
       active: seller.active === false ? true : false,
     });
+  };
+
+  const handleDeleteSeller = async (seller) => {
+    if (currentUser?.role !== "dona") {
+      setError("Apenas a conta da proprietária pode remover vendedoras.");
+      return;
+    }
+    if (
+      !window.confirm(
+        `Deseja remover permanentemente a vendedora "${seller.name}"? Esta ação não pode ser desfeita.`,
+      )
+    ) {
+      return;
+    }
+
+    setError("");
+    setSuccess("");
+    setDeletingId(seller.id);
+    try {
+      await deleteDoc(doc(db, "users", seller.id));
+      setSuccess(`Vendedora "${seller.name}" removida com sucesso.`);
+    } catch (err) {
+      console.error("Erro ao remover vendedora:", err);
+      setError("Não foi possível remover a vendedora.");
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   return (
@@ -2098,17 +2259,35 @@ function OwnerTeamTab({ salespersons }) {
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => toggleSellerActive(seller)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition self-start sm:self-auto cursor-pointer ${
-                      isActive
-                        ? "border-slate-200 text-slate-600 hover:bg-slate-50"
-                        : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                    }`}
-                  >
-                    {isActive ? "Desativar Acesso" : "Reativar Acesso"}
-                  </button>
+                  <div className="flex items-center gap-2 self-start sm:self-auto">
+                    <button
+                      type="button"
+                      onClick={() => toggleSellerActive(seller)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                        isActive
+                          ? "border-slate-200 text-slate-600 hover:bg-slate-50"
+                          : "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                      }`}
+                    >
+                      {isActive ? "Desativar Acesso" : "Reativar Acesso"}
+                    </button>
+
+                    {currentUser?.role === "dona" && (
+                      <button
+                        type="button"
+                        disabled={deletingId === seller.id}
+                        onClick={() => handleDeleteSeller(seller)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold border border-red-200 text-red-600 hover:bg-red-50 transition disabled:opacity-50 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>
+                          {deletingId === seller.id
+                            ? "Removendo..."
+                            : "Remover"}
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -2129,6 +2308,7 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
   );
   const [clientName, setClientName] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("Pix");
+  const [orderStatus, setOrderStatus] = useState("pago"); // 'pago' | 'não pago'
   const [searchTerm, setSearchTerm] = useState("");
   const [cart, setCart] = useState([]);
   const [submitting, setSubmitting] = useState(false);
@@ -2266,7 +2446,7 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
           items: cart.map(({ maxStock, ...rest }) => rest),
           totalAmount,
           totalProfit,
-          status: "concluido",
+          status: orderStatus,
           createdAt: serverTimestamp(),
         });
       });
@@ -2422,6 +2602,31 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
                       }`}
                     >
                       {pm.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Status do Pagamento
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {[
+                    { id: "pago", label: "Pago" },
+                    { id: "não pago", label: "Não pago" },
+                  ].map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => setOrderStatus(st.id)}
+                      className={`py-2 px-2.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                        orderStatus === st.id
+                          ? "bg-slate-900 text-white border-slate-900"
+                          : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                      }`}
+                    >
+                      {st.label}
                     </button>
                   ))}
                 </div>
@@ -2817,30 +3022,45 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100">
-                  {myOrders.map((o) => (
-                    <div
-                      key={o.id}
-                      className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                    >
-                      <div>
-                        <p className="text-xs font-bold text-slate-900">
-                          {formatDateTime(o.createdAt)} • {o.paymentMethod}
-                          {o.clientName && ` • Cliente: ${o.clientName}`}
-                        </p>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          {(o.items || [])
-                            .map(
-                              (i) =>
-                                `${i.quantity}x ${i.productName} (${i.variationName})`,
-                            )
-                            .join(", ")}
-                        </p>
+                  {myOrders.map((o) => {
+                    const normalizedStatus = normalizeOrderStatus(o.status);
+                    const statusMeta =
+                      ORDER_STATUS_OPTIONS.find(
+                        (opt) => opt.id === normalizedStatus,
+                      ) || ORDER_STATUS_OPTIONS[0];
+
+                    return (
+                      <div
+                        key={o.id}
+                        className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-xs font-bold text-slate-900">
+                              {formatDateTime(o.createdAt)} • {o.paymentMethod}
+                              {o.clientName && ` • Cliente: ${o.clientName}`}
+                            </p>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${statusMeta.badgeClass}`}
+                            >
+                              {statusMeta.label}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            {(o.items || [])
+                              .map(
+                                (i) =>
+                                  `${i.quantity}x ${i.productName} (${i.variationName})`,
+                              )
+                              .join(", ")}
+                          </p>
+                        </div>
+                        <span className="text-sm font-extrabold text-slate-900">
+                          {formatCurrency(o.totalAmount)}
+                        </span>
                       </div>
-                      <span className="text-sm font-extrabold text-slate-900">
-                        {formatCurrency(o.totalAmount)}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
