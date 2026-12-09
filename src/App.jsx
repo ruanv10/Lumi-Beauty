@@ -11,16 +11,13 @@ import {
   Minus,
   Trash2,
   Edit3,
-  Check,
   X,
   LogOut,
   AlertTriangle,
-  Calendar,
   CreditCard,
   Banknote,
   QrCode,
   UserPlus,
-  Store,
   ClipboardList,
   Award,
   Clock,
@@ -32,8 +29,15 @@ import {
   Receipt,
   Layers,
 } from "lucide-react";
-import { signInAnonymously, onAuthStateChanged } from "firebase/auth";
+import { initializeApp, getApps } from "firebase/app";
 import {
+  getAuth,
+  signInAnonymously,
+  signInWithCustomToken,
+  onAuthStateChanged,
+} from "firebase/auth";
+import {
+  getFirestore,
   collection,
   doc,
   addDoc,
@@ -43,8 +47,70 @@ import {
   serverTimestamp,
   runTransaction,
 } from "firebase/firestore";
-import { auth, db } from "./firebase";
 
+/* ============================================================================
+   CONFIGURAÇÃO HÍBRIDA (FIREBASE + FALLBACK LOCAL PERSISTENTE PARA PREVIEW)
+   ============================================================================ */
+let firebaseAuth = null;
+let firebaseDb = null;
+let hasFirebaseConfig = false;
+
+try {
+  const rawConfig =
+    typeof __firebase_config !== "undefined" ? __firebase_config : null;
+  if (rawConfig) {
+    const parsedConfig =
+      typeof rawConfig === "string" ? JSON.parse(rawConfig) : rawConfig;
+    if (parsedConfig && parsedConfig.apiKey) {
+      const app =
+        getApps().length > 0 ? getApps()[0] : initializeApp(parsedConfig);
+      firebaseAuth = getAuth(app);
+      firebaseDb = getFirestore(app);
+      hasFirebaseConfig = true;
+    }
+  }
+} catch (err) {
+  console.warn("Usando armazenamento local persistente no preview:", err);
+  hasFirebaseConfig = false;
+}
+
+const APP_ID =
+  typeof __app_id !== "undefined" && __app_id ? __app_id : "lumi-beauty-app";
+
+const getUsersCol = () =>
+  collection(firebaseDb, "artifacts", APP_ID, "public", "data", "users");
+const getProductsCol = () =>
+  collection(firebaseDb, "artifacts", APP_ID, "public", "data", "products");
+const getOrdersCol = () =>
+  collection(firebaseDb, "artifacts", APP_ID, "public", "data", "orders");
+
+const STORAGE_KEYS = {
+  users: "lumi_beauty_users_v1",
+  products: "lumi_beauty_products_v1",
+  orders: "lumi_beauty_orders_v1",
+};
+
+const readLocalList = (key) => {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+};
+
+const writeLocalList = (key, list) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(list));
+  } catch (err) {
+    console.error("Erro ao salvar localmente:", err);
+  }
+  window.dispatchEvent(new Event("lumi-local-sync"));
+};
+
+/* ============================================================================
+   CONSTANTES E UTILITÁRIOS
+   ============================================================================ */
 const CATEGORIES = [
   "Batom & Gloss",
   "Base & Corretivo",
@@ -52,7 +118,6 @@ const CATEGORIES = [
   "Blush, Iluminador & Pó",
   "Skincare",
   "Acessórios & Pincéis",
-  "Diversos",
 ];
 
 const PAYMENT_METHODS = [
@@ -128,10 +193,16 @@ const isExpiringSoon = (expiryDateStr) => {
   return diffDays <= 30;
 };
 
-export default function App() {
-  const [firebaseReady, setFirebaseReady] = useState(false);
-  const [firebaseError, setFirebaseError] = useState("");
+const generateId = (prefix = "id") =>
+  `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
+/* ============================================================================
+   COMPONENTE PRINCIPAL
+   ============================================================================ */
+export default function App() {
+  const [backendMode, setBackendMode] = useState(
+    hasFirebaseConfig ? "connecting" : "local",
+  );
   const [users, setUsers] = useState([]);
   const [products, setProducts] = useState([]);
   const [orders, setOrders] = useState([]);
@@ -145,20 +216,32 @@ export default function App() {
     }
   });
 
-  // Inicializa sessão técnica do Firebase Auth
+  // Inicializa autenticação Firebase quando configurado; caso contrário usa modo local
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+    if (!hasFirebaseConfig || !firebaseAuth) {
+      setBackendMode("local");
+      return;
+    }
+
+    const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
       if (user) {
-        setFirebaseReady(true);
-        setFirebaseError("");
+        setBackendMode("firebase");
       } else {
         try {
-          await signInAnonymously(auth);
+          if (
+            typeof __initial_auth_token !== "undefined" &&
+            __initial_auth_token
+          ) {
+            await signInWithCustomToken(firebaseAuth, __initial_auth_token);
+          } else {
+            await signInAnonymously(firebaseAuth);
+          }
         } catch (err) {
-          console.error("Erro na autenticação Firebase:", err);
-          setFirebaseError(
-            'Não foi possível conectar ao Firebase. Verifique o .env.local e ative o login "Anônimo" em Authentication > Sign-in method no Console do Firebase.',
+          console.warn(
+            "Falha ao autenticar no Firebase, alternando para modo local:",
+            err,
           );
+          setBackendMode("local");
         }
       }
     });
@@ -166,92 +249,412 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Listeners em tempo real no Firestore (coleções raiz: users, products, orders)
+  // Sincronização em tempo real (Firestore ou LocalStorage)
   useEffect(() => {
-    if (!firebaseReady) return;
+    if (backendMode === "connecting") return;
 
-    const unsubUsers = onSnapshot(
-      collection(db, "users"),
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-        setUsers(list);
-      },
-      (err) => {
-        console.error("Erro ao ler usuários:", err);
-        setFirebaseError(
-          "Erro de permissão ao ler usuários. Verifique as regras do Firestore.",
-        );
-      },
-    );
+    if (backendMode === "firebase" && firebaseDb) {
+      const unsubUsers = onSnapshot(
+        getUsersCol(),
+        (snapshot) => {
+          setUsers(snapshot.docs.map((d) => ({ id: d.id, ...d.data() })));
+        },
+        (err) => console.error("Erro ao ler usuários:", err),
+      );
 
-    const unsubProducts = onSnapshot(
-      collection(db, "products"),
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-        list.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-        setProducts(list);
-      },
-      (err) => console.error("Erro ao ler produtos:", err),
-    );
+      const unsubProducts = onSnapshot(
+        getProductsCol(),
+        (snapshot) => {
+          const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+          list.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+          setProducts(list);
+        },
+        (err) => console.error("Erro ao ler produtos:", err),
+      );
 
-    const unsubOrders = onSnapshot(
-      collection(db, "orders"),
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-        list.sort((a, b) => parseDate(b.createdAt) - parseDate(a.createdAt));
-        setOrders(list);
-      },
-      (err) => console.error("Erro ao ler pedidos:", err),
-    );
+      const unsubOrders = onSnapshot(
+        getOrdersCol(),
+        (snapshot) => {
+          const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+          list.sort((a, b) => parseDate(b.createdAt) - parseDate(a.createdAt));
+          setOrders(list);
+        },
+        (err) => console.error("Erro ao ler pedidos:", err),
+      );
 
-    return () => {
-      unsubUsers();
-      unsubProducts();
-      unsubOrders();
-    };
-  }, [firebaseReady]);
-
-  // Sincroniza usuário logado com atualizações do banco (desloga se desativado ou removido)
-  useEffect(() => {
-    if (!currentUser || users.length === 0) return;
-    const freshUser = users.find((u) => u.id === currentUser.id);
-    if (!freshUser || freshUser.active === false) {
-      handleLogout();
-    } else {
-      setCurrentUser(freshUser);
-      sessionStorage.setItem("lumi_beauty_user", JSON.stringify(freshUser));
+      return () => {
+        unsubUsers();
+        unsubProducts();
+        unsubOrders();
+      };
     }
-  }, [users]);
 
-  const handleLoginSuccess = (user) => {
-    setCurrentUser(user);
-    sessionStorage.setItem("lumi_beauty_user", JSON.stringify(user));
-  };
+    // Modo LocalStorage reativo
+    const loadFromLocal = () => {
+      const localUsers = readLocalList(STORAGE_KEYS.users);
+      const localProducts = readLocalList(STORAGE_KEYS.products).sort((a, b) =>
+        (a.name || "").localeCompare(b.name || ""),
+      );
+      const localOrders = readLocalList(STORAGE_KEYS.orders).sort(
+        (a, b) => parseDate(b.createdAt) - parseDate(a.createdAt),
+      );
+      setUsers(localUsers);
+      setProducts(localProducts);
+      setOrders(localOrders);
+    };
+
+    loadFromLocal();
+    window.addEventListener("lumi-local-sync", loadFromLocal);
+    window.addEventListener("storage", loadFromLocal);
+    return () => {
+      window.removeEventListener("lumi-local-sync", loadFromLocal);
+      window.removeEventListener("storage", loadFromLocal);
+    };
+  }, [backendMode]);
 
   const handleLogout = () => {
     setCurrentUser(null);
     sessionStorage.removeItem("lumi_beauty_user");
   };
 
-  if (firebaseError) {
-    return (
-      <div className="min-h-screen bg-rose-50 flex items-center justify-center p-4">
-        <div className="max-w-md w-full bg-white rounded-2xl shadow-lg border border-rose-200 p-6 text-center space-y-4">
-          <div className="w-12 h-12 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
-            <AlertTriangle className="w-6 h-6" />
-          </div>
-          <h2 className="text-lg font-bold text-slate-900">
-            Configuração do Firebase Pendente
-          </h2>
-          <p className="text-sm text-slate-600 leading-relaxed">
-            {firebaseError}
-          </p>
-        </div>
-      </div>
-    );
-  }
+  // Mantém usuário logado sincronizado caso seja desativado ou removido
+  useEffect(() => {
+    if (!currentUser || users.length === 0) return;
+    const freshUser = users.find((u) => u.id === currentUser.id);
+    if (!freshUser || freshUser.active === false) {
+      handleLogout();
+    } else if (
+      freshUser.name !== currentUser.name ||
+      freshUser.role !== currentUser.role
+    ) {
+      setCurrentUser(freshUser);
+      sessionStorage.setItem("lumi_beauty_user", JSON.stringify(freshUser));
+    }
+  }, [users, currentUser]);
 
-  if (!firebaseReady) {
+  const handleLoginSuccess = (user) => {
+    setCurrentUser(user);
+    sessionStorage.setItem("lumi_beauty_user", JSON.stringify(user));
+  };
+
+  // Camada unificada de escrita (Firestore ou LocalStorage)
+  const storeActions = useMemo(() => {
+    const isFirebase = backendMode === "firebase" && Boolean(firebaseDb);
+
+    return {
+      async createUser(userData) {
+        if (isFirebase) {
+          const payload = { ...userData, createdAt: serverTimestamp() };
+          const ref = await addDoc(getUsersCol(), payload);
+          return { id: ref.id, ...userData, createdAt: new Date().toISOString() };
+        }
+        const list = readLocalList(STORAGE_KEYS.users);
+        const created = {
+          id: generateId("usr"),
+          ...userData,
+          createdAt: new Date().toISOString(),
+        };
+        writeLocalList(STORAGE_KEYS.users, [...list, created]);
+        return created;
+      },
+
+      async updateUser(userId, partial) {
+        if (isFirebase) {
+          await updateDoc(doc(getUsersCol(), userId), partial);
+          return;
+        }
+        const list = readLocalList(STORAGE_KEYS.users).map((u) =>
+          u.id === userId ? { ...u, ...partial } : u,
+        );
+        writeLocalList(STORAGE_KEYS.users, list);
+      },
+
+      async deleteUser(userId) {
+        if (isFirebase) {
+          await deleteDoc(doc(getUsersCol(), userId));
+          return;
+        }
+        const list = readLocalList(STORAGE_KEYS.users).filter(
+          (u) => u.id !== userId,
+        );
+        writeLocalList(STORAGE_KEYS.users, list);
+      },
+
+      async saveProduct(productId, payload) {
+        if (isFirebase) {
+          if (productId) {
+            await updateDoc(doc(getProductsCol(), productId), {
+              ...payload,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await addDoc(getProductsCol(), {
+              ...payload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          return;
+        }
+        const list = readLocalList(STORAGE_KEYS.products);
+        const nowIso = new Date().toISOString();
+        if (productId) {
+          const updated = list.map((p) =>
+            p.id === productId ? { ...p, ...payload, updatedAt: nowIso } : p,
+          );
+          writeLocalList(STORAGE_KEYS.products, updated);
+        } else {
+          const created = {
+            id: generateId("prd"),
+            ...payload,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          writeLocalList(STORAGE_KEYS.products, [...list, created]);
+        }
+      },
+
+      async deleteProduct(productId) {
+        if (isFirebase) {
+          await deleteDoc(doc(getProductsCol(), productId));
+          return;
+        }
+        const list = readLocalList(STORAGE_KEYS.products).filter(
+          (p) => p.id !== productId,
+        );
+        writeLocalList(STORAGE_KEYS.products, list);
+      },
+
+      async updateOrderStatus(orderId, nextStatus) {
+        if (isFirebase) {
+          const updatePayload = {
+            status: nextStatus,
+            updatedAt: serverTimestamp(),
+          };
+          if (nextStatus === "entregue") {
+            updatePayload.deliveredAt = serverTimestamp();
+          }
+          await updateDoc(doc(getOrdersCol(), orderId), updatePayload);
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const list = readLocalList(STORAGE_KEYS.orders).map((o) => {
+          if (o.id !== orderId) return o;
+          return {
+            ...o,
+            status: nextStatus,
+            updatedAt: nowIso,
+            ...(nextStatus === "entregue" ? { deliveredAt: nowIso } : {}),
+          };
+        });
+        writeLocalList(STORAGE_KEYS.orders, list);
+      },
+
+      async createOrderWithStockDeduction(cartItems, orderMeta) {
+        if (isFirebase) {
+          await runTransaction(firebaseDb, async (transaction) => {
+            const uniqueProductIds = [
+              ...new Set(cartItems.map((i) => i.productId)),
+            ];
+            const productMap = new Map();
+
+            for (const pid of uniqueProductIds) {
+              const pRef = doc(getProductsCol(), pid);
+              const pSnap = await transaction.get(pRef);
+              if (!pSnap.exists()) {
+                throw new Error(
+                  "Um dos produtos selecionados não foi encontrado.",
+                );
+              }
+              productMap.set(pid, { ref: pRef, data: pSnap.data() });
+            }
+
+            for (const item of cartItems) {
+              const entry = productMap.get(item.productId);
+              const variations = [...(entry.data.variations || [])];
+              const vIdx = variations.findIndex(
+                (v) => v.id === item.variationId,
+              );
+              if (vIdx === -1) {
+                throw new Error(`Tom "${item.variationName}" não encontrado.`);
+              }
+              if (Number(variations[vIdx].stock || 0) < item.quantity) {
+                throw new Error(
+                  `Estoque insuficiente para ${item.productName} (${item.variationName}).`,
+                );
+              }
+              variations[vIdx] = {
+                ...variations[vIdx],
+                stock: Number(variations[vIdx].stock || 0) - item.quantity,
+              };
+              entry.data = { ...entry.data, variations };
+            }
+
+            for (const entry of productMap.values()) {
+              transaction.update(entry.ref, {
+                variations: entry.data.variations,
+                updatedAt: serverTimestamp(),
+              });
+            }
+
+            const newOrderRef = doc(getOrdersCol());
+            transaction.set(newOrderRef, {
+              ...orderMeta,
+              createdAt: serverTimestamp(),
+            });
+          });
+          return;
+        }
+
+        // Transação equivalente no LocalStorage (desconta estoque sem alterar preço do item)
+        const allProducts = readLocalList(STORAGE_KEYS.products);
+        const productMap = new Map(
+          allProducts.map((p) => [
+            p.id,
+            { ...p, variations: [...(p.variations || [])] },
+          ]),
+        );
+
+        for (const item of cartItems) {
+          const prod = productMap.get(item.productId);
+          if (!prod) {
+            throw new Error("Um dos produtos selecionados não foi encontrado.");
+          }
+          const vIdx = prod.variations.findIndex(
+            (v) => v.id === item.variationId,
+          );
+          if (vIdx === -1) {
+            throw new Error(`Tom "${item.variationName}" não encontrado.`);
+          }
+          if (Number(prod.variations[vIdx].stock || 0) < item.quantity) {
+            throw new Error(
+              `Estoque insuficiente para ${item.productName} (${item.variationName}).`,
+            );
+          }
+          prod.variations[vIdx] = {
+            ...prod.variations[vIdx],
+            stock: Number(prod.variations[vIdx].stock || 0) - item.quantity,
+          };
+          prod.updatedAt = new Date().toISOString();
+        }
+
+        const allOrders = readLocalList(STORAGE_KEYS.orders);
+        const newOrder = {
+          id: generateId("ord"),
+          ...orderMeta,
+          createdAt: new Date().toISOString(),
+        };
+
+        writeLocalList(STORAGE_KEYS.products, Array.from(productMap.values()));
+        writeLocalList(STORAGE_KEYS.orders, [newOrder, ...allOrders]);
+      },
+
+      async cancelOrderAndRestoreStock(order) {
+        if (isFirebase) {
+          await runTransaction(firebaseDb, async (transaction) => {
+            const orderRef = doc(getOrdersCol(), order.id);
+            const orderSnap = await transaction.get(orderRef);
+            if (
+              !orderSnap.exists() ||
+              orderSnap.data().status === "cancelado"
+            ) {
+              throw new Error("Pedido já cancelado.");
+            }
+
+            const uniqueProductIds = [
+              ...new Set((order.items || []).map((i) => i.productId)),
+            ];
+            const productMap = new Map();
+
+            for (const pid of uniqueProductIds) {
+              const pRef = doc(getProductsCol(), pid);
+              const pSnap = await transaction.get(pRef);
+              if (pSnap.exists()) {
+                productMap.set(pid, { ref: pRef, data: pSnap.data() });
+              }
+            }
+
+            for (const item of order.items || []) {
+              const entry = productMap.get(item.productId);
+              if (!entry) continue;
+              const variations = [...(entry.data.variations || [])];
+              const idx = variations.findIndex(
+                (v) => v.id === item.variationId,
+              );
+              if (idx !== -1) {
+                variations[idx] = {
+                  ...variations[idx],
+                  stock:
+                    Number(variations[idx].stock || 0) +
+                    Number(item.quantity || 0),
+                };
+                entry.data = { ...entry.data, variations };
+              }
+            }
+
+            for (const entry of productMap.values()) {
+              transaction.update(entry.ref, {
+                variations: entry.data.variations,
+                updatedAt: serverTimestamp(),
+              });
+            }
+
+            transaction.update(orderRef, {
+              status: "cancelado",
+              canceledAt: serverTimestamp(),
+            });
+          });
+          return;
+        }
+
+        const allOrders = readLocalList(STORAGE_KEYS.orders);
+        const target = allOrders.find((o) => o.id === order.id);
+        if (!target || target.status === "cancelado") {
+          throw new Error("Pedido já cancelado.");
+        }
+
+        const allProducts = readLocalList(STORAGE_KEYS.products);
+        const productMap = new Map(
+          allProducts.map((p) => [
+            p.id,
+            { ...p, variations: [...(p.variations || [])] },
+          ]),
+        );
+
+        for (const item of order.items || []) {
+          const prod = productMap.get(item.productId);
+          if (!prod) continue;
+          const idx = prod.variations.findIndex(
+            (v) => v.id === item.variationId,
+          );
+          if (idx !== -1) {
+            prod.variations[idx] = {
+              ...prod.variations[idx],
+              stock:
+                Number(prod.variations[idx].stock || 0) +
+                Number(item.quantity || 0),
+            };
+            prod.updatedAt = new Date().toISOString();
+          }
+        }
+
+        const updatedOrders = allOrders.map((o) =>
+          o.id === order.id
+            ? {
+                ...o,
+                status: "cancelado",
+                canceledAt: new Date().toISOString(),
+              }
+            : o,
+        );
+
+        writeLocalList(STORAGE_KEYS.products, Array.from(productMap.values()));
+        writeLocalList(STORAGE_KEYS.orders, updatedOrders);
+      },
+    };
+  }, [backendMode]);
+
+  if (backendMode === "connecting") {
     return (
       <div className="min-h-screen bg-gradient-to-br from-rose-50 via-white to-pink-50 flex items-center justify-center">
         <div className="flex flex-col items-center gap-3">
@@ -267,7 +670,13 @@ export default function App() {
   }
 
   if (!currentUser) {
-    return <AuthScreen users={users} onLogin={handleLoginSuccess} />;
+    return (
+      <AuthScreen
+        users={users}
+        storeActions={storeActions}
+        onLogin={handleLoginSuccess}
+      />
+    );
   }
 
   return currentUser.role === "dona" ? (
@@ -276,6 +685,7 @@ export default function App() {
       users={users}
       products={products}
       orders={orders}
+      storeActions={storeActions}
       onLogout={handleLogout}
     />
   ) : (
@@ -283,15 +693,16 @@ export default function App() {
       currentUser={currentUser}
       products={products}
       orders={orders}
+      storeActions={storeActions}
       onLogout={handleLogout}
     />
   );
 }
 
 /* ============================================================================
-   TELA DE LOGIN E CADASTRO INDIVIDUAL
+   TELA DE LOGIN, CADASTRO INDIVIDUAL E DEMONSTRAÇÃO RÁPIDA
    ============================================================================ */
-function AuthScreen({ users, onLogin }) {
+function AuthScreen({ users, storeActions, onLogin }) {
   const hasOwner = useMemo(() => users.some((u) => u.role === "dona"), [users]);
   const [mode, setMode] = useState("login"); // 'login' | 'register-seller' | 'setup-owner'
 
@@ -354,18 +765,15 @@ function AuthScreen({ users, onLogin }) {
           return;
         }
 
-        const newSeller = {
+        const created = await storeActions.createUser({
           name: name.trim(),
           email: normalizedEmail,
           phone: phone.trim(),
           password,
           role: "vendedora",
           active: true,
-          createdAt: serverTimestamp(),
-        };
-
-        const docRef = await addDoc(collection(db, "users"), newSeller);
-        onLogin({ id: docRef.id, ...newSeller });
+        });
+        onLogin(created);
       } else if (mode === "setup-owner") {
         if (hasOwner) {
           setError("A conta da proprietária já foi configurada.");
@@ -378,22 +786,79 @@ function AuthScreen({ users, onLogin }) {
           return;
         }
 
-        const newOwner = {
+        const created = await storeActions.createUser({
           name: name.trim(),
           email: normalizedEmail,
           phone: phone.trim(),
           password,
           role: "dona",
           active: true,
-          createdAt: serverTimestamp(),
-        };
-
-        const docRef = await addDoc(collection(db, "users"), newOwner);
-        onLogin({ id: docRef.id, ...newOwner });
+        });
+        onLogin(created);
       }
     } catch (err) {
       console.error(err);
       setError("Ocorreu um erro ao processar sua solicitação.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLoadDemoData = async () => {
+    setError("");
+    setLoading(true);
+    try {
+      const createdOwner = await storeActions.createUser({
+        name: "Juliana Lumi",
+        email: "dona@lumibeauty.com",
+        phone: "(11) 98888-7777",
+        password: "1234",
+        role: "dona",
+        active: true,
+      });
+
+      await storeActions.createUser({
+        name: "Mariana Silva",
+        email: "mariana@lumibeauty.com",
+        phone: "(11) 97777-6666",
+        password: "1234",
+        role: "vendedora",
+        active: true,
+      });
+
+      await storeActions.saveProduct(null, {
+        name: "Base Líquida Soft Matte",
+        brand: "Lumi Beauty",
+        category: "Base & Corretivo",
+        costPrice: 24.5,
+        salePrice: 59.9,
+        expiryDate: "",
+        imageUrl: "",
+        variations: [
+          { id: "v_1", name: "Tom 01 - Claro", stock: 12 },
+          { id: "v_2", name: "Tom 02 - Médio", stock: 8 },
+          { id: "v_3", name: "Tom 03 - Escuro", stock: 3 },
+        ],
+      });
+
+      await storeActions.saveProduct(null, {
+        name: "Gloss Labial Crystal",
+        brand: "Lumi Beauty",
+        category: "Batom & Gloss",
+        costPrice: 12.0,
+        salePrice: 34.9,
+        expiryDate: "",
+        imageUrl: "",
+        variations: [
+          { id: "v_4", name: "Rosa Cristal", stock: 15 },
+          { id: "v_5", name: "Nude Pérola", stock: 9 },
+        ],
+      });
+
+      onLogin(createdOwner);
+    } catch (err) {
+      console.error("Erro ao carregar demonstração:", err);
+      setError("Não foi possível carregar o ambiente de demonstração.");
     } finally {
       setLoading(false);
     }
@@ -417,12 +882,11 @@ function AuthScreen({ users, onLogin }) {
 
         {/* Card Principal */}
         <div className="bg-white rounded-3xl shadow-xl shadow-rose-100/60 border border-rose-100 overflow-hidden">
-          {/* Abas de Acesso */}
           <div className="grid grid-cols-2 border-b border-slate-100 bg-slate-50/70 p-1.5 gap-1">
             <button
               type="button"
               onClick={() => resetForm("login")}
-              className={`py-2.5 text-sm font-semibold rounded-xl transition ${
+              className={`py-2.5 text-sm font-semibold rounded-xl transition cursor-pointer ${
                 mode === "login"
                   ? "bg-white text-rose-600 shadow-sm"
                   : "text-slate-500 hover:text-slate-700"
@@ -433,7 +897,7 @@ function AuthScreen({ users, onLogin }) {
             <button
               type="button"
               onClick={() => resetForm("register-seller")}
-              className={`py-2.5 text-sm font-semibold rounded-xl transition ${
+              className={`py-2.5 text-sm font-semibold rounded-xl transition cursor-pointer ${
                 mode === "register-seller"
                   ? "bg-white text-rose-600 shadow-sm"
                   : "text-slate-500 hover:text-slate-700"
@@ -528,7 +992,7 @@ function AuthScreen({ users, onLogin }) {
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
                 >
                   {showPassword ? (
                     <EyeOff className="w-4 h-4" />
@@ -554,7 +1018,7 @@ function AuthScreen({ users, onLogin }) {
             </button>
 
             {!hasOwner && mode !== "setup-owner" && (
-              <div className="pt-3 border-t border-slate-100 text-center">
+              <div className="pt-3 border-t border-slate-100 space-y-2.5 text-center">
                 <button
                   type="button"
                   onClick={() => resetForm("setup-owner")}
@@ -563,6 +1027,19 @@ function AuthScreen({ users, onLogin }) {
                   <ShieldCheck className="w-4 h-4" />
                   Primeiro acesso? Configurar conta da Dona da Loja
                 </button>
+
+                {users.length === 0 && (
+                  <div>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={handleLoadDemoData}
+                      className="w-full py-2 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold transition cursor-pointer"
+                    >
+                      Entrar com Loja Demonstração (Dados Prontos)
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </form>
@@ -575,7 +1052,14 @@ function AuthScreen({ users, onLogin }) {
 /* ============================================================================
    PAINEL DA DONA (PROPRIETÁRIA)
    ============================================================================ */
-function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
+function OwnerPortal({
+  currentUser,
+  users,
+  products,
+  orders,
+  storeActions,
+  onLogout,
+}) {
   const [activeTab, setActiveTab] = useState("dashboard"); // 'dashboard' | 'products' | 'orders' | 'team'
   const [period, setPeriod] = useState("month"); // 'today' | 'week' | 'month' | 'all'
   const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthKey());
@@ -591,7 +1075,8 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
 
   // Quantidade de pedidos ativos no quadro (exclui "entregue")
   const activeBoardOrdersCount = useMemo(
-    () => orders.filter((o) => normalizeOrderStatus(o.status) !== "entregue").length,
+    () =>
+      orders.filter((o) => normalizeOrderStatus(o.status) !== "entregue").length,
     [orders],
   );
 
@@ -677,7 +1162,6 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
       };
     });
 
-    // Inclui vendas feitas diretamente pela Dona, se houver
     const ownerOrders = monthOrders.filter((o) => o.sellerRole === "dona");
     if (ownerOrders.length > 0) {
       const totalSold = ownerOrders.reduce(
@@ -897,7 +1381,7 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
                   {formatCurrency(metrics.profit)}
                 </p>
                 <p className="text-xs text-slate-500 mt-1">
-                  Venda menos custo cadastrado
+                  Venda menos custo cadastrado e descontos
                 </p>
               </div>
 
@@ -1070,6 +1554,7 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
         {activeTab === "products" && (
           <OwnerProductsTab
             products={products}
+            storeActions={storeActions}
             onNewProduct={handleOpenNewProduct}
             onEditProduct={handleOpenEditProduct}
           />
@@ -1078,12 +1563,17 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
         {activeTab === "orders" && (
           <OwnerOrdersTab
             orders={orders}
+            storeActions={storeActions}
             onOpenNewOrder={() => setIsOrderModalOpen(true)}
           />
         )}
 
         {activeTab === "team" && (
-          <OwnerTeamTab currentUser={currentUser} salespersons={salespersons} />
+          <OwnerTeamTab
+            currentUser={currentUser}
+            salespersons={salespersons}
+            storeActions={storeActions}
+          />
         )}
       </main>
 
@@ -1091,16 +1581,18 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
       {isProductModalOpen && (
         <ProductFormModal
           product={editingProduct}
+          storeActions={storeActions}
           onClose={() => setIsProductModalOpen(false)}
         />
       )}
 
-      {/* Modal de Novo Pedido (Dona também pode adicionar pedidos) */}
+      {/* Modal de Novo Pedido */}
       {isOrderModalOpen && (
         <NewOrderModal
           currentUser={currentUser}
           salespersons={salespersons}
           products={products}
+          storeActions={storeActions}
           onClose={() => setIsOrderModalOpen(false)}
         />
       )}
@@ -1111,9 +1603,15 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
 /* ============================================================================
    ABA DE PRODUTOS E ESTOQUE (DONA)
    ============================================================================ */
-function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
+function OwnerProductsTab({
+  products,
+  storeActions,
+  onNewProduct,
+  onEditProduct,
+}) {
   const [searchTerm, setSearchTerm] = useState("");
   const [filterType, setFilterType] = useState("all"); // 'all' | 'low' | 'out' | 'expiring'
+  const [confirmDeleteProduct, setConfirmDeleteProduct] = useState(null);
 
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
@@ -1151,18 +1649,15 @@ function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
       return v;
     });
 
-    await updateDoc(doc(db, "products", product.id), {
+    await storeActions.saveProduct(product.id, {
       variations: updatedVariations,
-      updatedAt: serverTimestamp(),
     });
   };
 
-  const handleDeleteProduct = async (product) => {
-    if (
-      !window.confirm(`Deseja realmente excluir "${product.name}" do catálogo?`)
-    )
-      return;
-    await deleteDoc(doc(db, "products", product.id));
+  const confirmAndDeleteProduct = async () => {
+    if (!confirmDeleteProduct) return;
+    await storeActions.deleteProduct(confirmDeleteProduct.id);
+    setConfirmDeleteProduct(null);
   };
 
   return (
@@ -1373,7 +1868,7 @@ function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleDeleteProduct(product)}
+                    onClick={() => setConfirmDeleteProduct(product)}
                     className="inline-flex items-center gap-1 text-xs font-medium text-slate-400 hover:text-red-600 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -1385,6 +1880,17 @@ function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
           })}
         </div>
       )}
+
+      {/* Modal de Confirmação de Exclusão de Produto */}
+      {confirmDeleteProduct && (
+        <ConfirmDialog
+          title="Excluir Produto"
+          message={`Deseja realmente excluir "${confirmDeleteProduct.name}" do catálogo?`}
+          confirmLabel="Excluir Produto"
+          onCancel={() => setConfirmDeleteProduct(null)}
+          onConfirm={confirmAndDeleteProduct}
+        />
+      )}
     </div>
   );
 }
@@ -1392,7 +1898,7 @@ function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
 /* ============================================================================
    MODAL DE CADASTRO / EDIÇÃO DE PRODUTO
    ============================================================================ */
-function ProductFormModal({ product, onClose }) {
+function ProductFormModal({ product, storeActions, onClose }) {
   const [name, setName] = useState(product?.name || "");
   const [brand, setBrand] = useState(product?.brand || "");
   const [category, setCategory] = useState(product?.category || CATEGORIES[0]);
@@ -1403,15 +1909,16 @@ function ProductFormModal({ product, onClose }) {
   const [variations, setVariations] = useState(
     product?.variations?.length
       ? product.variations
-      : [{ id: `var_${Date.now()}`, name: "Padrão / Único", stock: 10 }],
+      : [{ id: generateId("var"), name: "Padrão / Único", stock: 10 }],
   );
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
 
   const handleAddVariation = () => {
     setVariations([
       ...variations,
       {
-        id: `var_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: generateId("var"),
         name: "",
         stock: 5,
       },
@@ -1438,7 +1945,11 @@ function ProductFormModal({ product, onClose }) {
 
   const handleSave = async (e) => {
     e.preventDefault();
-    if (!name.trim() || Number(salePrice) <= 0) return;
+    setError("");
+    if (!name.trim() || Number(salePrice) <= 0) {
+      setError("Informe o nome do produto e um preço de venda maior que zero.");
+      return;
+    }
 
     const cleanVariations = variations
       .filter((v) => v.name.trim())
@@ -1448,7 +1959,10 @@ function ProductFormModal({ product, onClose }) {
         stock: Number(v.stock) || 0,
       }));
 
-    if (cleanVariations.length === 0) return;
+    if (cleanVariations.length === 0) {
+      setError("Adicione pelo menos um tom ou variação válida.");
+      return;
+    }
 
     setSaving(true);
     try {
@@ -1461,21 +1975,13 @@ function ProductFormModal({ product, onClose }) {
         expiryDate: expiryDate || "",
         imageUrl: imageUrl.trim(),
         variations: cleanVariations,
-        updatedAt: serverTimestamp(),
       };
 
-      if (product?.id) {
-        await updateDoc(doc(db, "products", product.id), payload);
-      } else {
-        await addDoc(collection(db, "products"), {
-          ...payload,
-          createdAt: serverTimestamp(),
-        });
-      }
+      await storeActions.saveProduct(product?.id || null, payload);
       onClose();
     } catch (err) {
       console.error("Erro ao salvar produto:", err);
-      alert("Não foi possível salvar o produto.");
+      setError("Não foi possível salvar o produto. Tente novamente.");
     } finally {
       setSaving(false);
     }
@@ -1500,6 +2006,12 @@ function ProductFormModal({ product, onClose }) {
           onSubmit={handleSave}
           className="p-6 space-y-4 max-h-[80vh] overflow-y-auto"
         >
+          {error && (
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-700">
+              {error}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1692,29 +2204,24 @@ function ProductFormModal({ product, onClose }) {
 /* ============================================================================
    ABA DE PEDIDOS (DONA)
    ============================================================================ */
-function OwnerOrdersTab({ orders, onOpenNewOrder }) {
+function OwnerOrdersTab({ orders, storeActions, onOpenNewOrder }) {
   const [statusFilter, setStatusFilter] = useState("all"); // 'all' | 'pago' | 'não pago' | 'entregue' | 'cancelado'
   const [searchTerm, setSearchTerm] = useState("");
   const [refundingId, setRefundingId] = useState(null);
   const [updatingStatusId, setUpdatingStatusId] = useState(null);
   const [statusFeedback, setStatusFeedback] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [confirmCancelOrder, setConfirmCancelOrder] = useState(null);
 
   // Listener de mudança de status do pedido
   const handleOrderStatusChange = async (order, nextStatus) => {
     if (!order?.id || order.status === "cancelado") return;
     setUpdatingStatusId(order.id);
     setStatusFeedback("");
+    setActionError("");
 
     try {
-      const updatePayload = {
-        status: nextStatus,
-        updatedAt: serverTimestamp(),
-      };
-      if (nextStatus === "entregue") {
-        updatePayload.deliveredAt = serverTimestamp();
-      }
-
-      await updateDoc(doc(db, "orders", order.id), updatePayload);
+      await storeActions.updateOrderStatus(order.id, nextStatus);
 
       if (nextStatus === "entregue" && statusFilter !== "entregue") {
         setStatusFeedback(
@@ -1723,7 +2230,7 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
       }
     } catch (err) {
       console.error("Erro ao atualizar status do pedido:", err);
-      alert("Não foi possível atualizar o status do pedido.");
+      setActionError("Não foi possível atualizar o status do pedido.");
     } finally {
       setUpdatingStatusId(null);
     }
@@ -1761,68 +2268,18 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
     });
   }, [orders, statusFilter, searchTerm]);
 
-  const handleCancelOrder = async (order) => {
-    if (order.status === "cancelado") return;
-    if (
-      !window.confirm(
-        "Cancelar este pedido? Os itens vendidos voltarão automaticamente para o estoque.",
-      )
-    ) {
-      return;
-    }
-
+  const executeCancelOrder = async () => {
+    const order = confirmCancelOrder;
+    if (!order || order.status === "cancelado") return;
+    setConfirmCancelOrder(null);
+    setActionError("");
     setRefundingId(order.id);
+
     try {
-      await runTransaction(db, async (transaction) => {
-        const orderRef = doc(db, "orders", order.id);
-        const orderSnap = await transaction.get(orderRef);
-        if (!orderSnap.exists() || orderSnap.data().status === "cancelado") {
-          throw new Error("Pedido já cancelado.");
-        }
-
-        const uniqueProductIds = [
-          ...new Set((order.items || []).map((i) => i.productId)),
-        ];
-        const productMap = new Map();
-
-        for (const pid of uniqueProductIds) {
-          const pRef = doc(db, "products", pid);
-          const pSnap = await transaction.get(pRef);
-          if (pSnap.exists()) {
-            productMap.set(pid, { ref: pRef, data: pSnap.data() });
-          }
-        }
-
-        for (const item of order.items || []) {
-          const entry = productMap.get(item.productId);
-          if (!entry) continue;
-          const variations = [...(entry.data.variations || [])];
-          const idx = variations.findIndex((v) => v.id === item.variationId);
-          if (idx !== -1) {
-            variations[idx] = {
-              ...variations[idx],
-              stock:
-                Number(variations[idx].stock || 0) + Number(item.quantity || 0),
-            };
-            entry.data = { ...entry.data, variations };
-          }
-        }
-
-        for (const entry of productMap.values()) {
-          transaction.update(entry.ref, {
-            variations: entry.data.variations,
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        transaction.update(orderRef, {
-          status: "cancelado",
-          canceledAt: serverTimestamp(),
-        });
-      });
+      await storeActions.cancelOrderAndRestoreStock(order);
     } catch (err) {
       console.error("Erro ao cancelar pedido:", err);
-      alert(err.message || "Erro ao estornar pedido.");
+      setActionError(err.message || "Erro ao estornar pedido.");
     } finally {
       setRefundingId(null);
     }
@@ -1848,6 +2305,19 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
           <span>Adicionar Pedido</span>
         </button>
       </div>
+
+      {actionError && (
+        <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700 flex items-center justify-between gap-2">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError("")}
+            className="text-red-500 hover:text-red-700 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {statusFeedback && (
         <div className="p-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-xs font-semibold text-sky-800 flex items-center justify-between gap-2">
@@ -1921,6 +2391,7 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
             const statusMeta =
               ORDER_STATUS_OPTIONS.find((opt) => opt.id === currentStatus) ||
               ORDER_STATUS_OPTIONS[0];
+            const discountVal = Number(order.discountAmount || 0);
 
             return (
               <div
@@ -1984,7 +2455,7 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
                         <button
                           type="button"
                           disabled={refundingId === order.id}
-                          onClick={() => handleCancelOrder(order)}
+                          onClick={() => setConfirmCancelOrder(order)}
                           className="inline-flex items-center gap-1 text-xs font-semibold text-slate-400 hover:text-red-600 cursor-pointer"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
@@ -2011,6 +2482,20 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
                     ))}
                   </div>
                   <div className="text-left sm:text-right shrink-0">
+                    {discountVal > 0 && (
+                      <p className="text-[11px] text-emerald-700 font-semibold mb-0.5">
+                        Subtotal:{" "}
+                        {formatCurrency(
+                          order.subtotalAmount ??
+                            Number(order.totalAmount || 0) + discountVal,
+                        )}{" "}
+                        • Desconto: -{formatCurrency(discountVal)}
+                        {order.discountType === "percent" &&
+                        order.discountInput
+                          ? ` (${order.discountInput}%)`
+                          : ""}
+                      </p>
+                    )}
                     <p className="text-xs text-slate-500">Total do Pedido</p>
                     <p className="text-lg font-extrabold text-slate-900">
                       {formatCurrency(order.totalAmount)}
@@ -2022,6 +2507,16 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
           })}
         </div>
       )}
+
+      {confirmCancelOrder && (
+        <ConfirmDialog
+          title="Estornar Pedido"
+          message="Cancelar este pedido? Os itens vendidos voltarão automaticamente para o estoque."
+          confirmLabel="Confirmar Estorno"
+          onCancel={() => setConfirmCancelOrder(null)}
+          onConfirm={executeCancelOrder}
+        />
+      )}
     </div>
   );
 }
@@ -2029,7 +2524,7 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
 /* ============================================================================
    ABA DE EQUIPE / CADASTRO E REMOÇÃO DE FUNCIONÁRIAS (SOMENTE DONA)
    ============================================================================ */
-function OwnerTeamTab({ currentUser, salespersons }) {
+function OwnerTeamTab({ currentUser, salespersons, storeActions }) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
@@ -2038,6 +2533,7 @@ function OwnerTeamTab({ currentUser, salespersons }) {
   const [success, setSuccess] = useState("");
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState(null);
+  const [confirmDeleteSeller, setConfirmDeleteSeller] = useState(null);
 
   const handleAddSeller = async (e) => {
     e.preventDefault();
@@ -2057,14 +2553,13 @@ function OwnerTeamTab({ currentUser, salespersons }) {
 
     setSaving(true);
     try {
-      await addDoc(collection(db, "users"), {
+      await storeActions.createUser({
         name: name.trim(),
         email: normalizedEmail,
         phone: phone.trim(),
         password,
         role: "vendedora",
         active: true,
-        createdAt: serverTimestamp(),
       });
       setName("");
       setEmail("");
@@ -2083,21 +2578,18 @@ function OwnerTeamTab({ currentUser, salespersons }) {
 
   const toggleSellerActive = async (seller) => {
     if (currentUser?.role !== "dona") return;
-    await updateDoc(doc(db, "users", seller.id), {
+    await storeActions.updateUser(seller.id, {
       active: seller.active === false ? true : false,
     });
   };
 
-  const handleDeleteSeller = async (seller) => {
+  const executeDeleteSeller = async () => {
+    const seller = confirmDeleteSeller;
+    setConfirmDeleteSeller(null);
+    if (!seller) return;
+
     if (currentUser?.role !== "dona") {
       setError("Apenas a conta da proprietária pode remover vendedoras.");
-      return;
-    }
-    if (
-      !window.confirm(
-        `Deseja remover permanentemente a vendedora "${seller.name}"? Esta ação não pode ser desfeita.`,
-      )
-    ) {
       return;
     }
 
@@ -2105,7 +2597,7 @@ function OwnerTeamTab({ currentUser, salespersons }) {
     setSuccess("");
     setDeletingId(seller.id);
     try {
-      await deleteDoc(doc(db, "users", seller.id));
+      await storeActions.deleteUser(seller.id);
       setSuccess(`Vendedora "${seller.name}" removida com sucesso.`);
     } catch (err) {
       console.error("Erro ao remover vendedora:", err);
@@ -2276,7 +2768,7 @@ function OwnerTeamTab({ currentUser, salespersons }) {
                       <button
                         type="button"
                         disabled={deletingId === seller.id}
-                        onClick={() => handleDeleteSeller(seller)}
+                        onClick={() => setConfirmDeleteSeller(seller)}
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold border border-red-200 text-red-600 hover:bg-red-50 transition disabled:opacity-50 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -2294,14 +2786,30 @@ function OwnerTeamTab({ currentUser, salespersons }) {
           </div>
         )}
       </div>
+
+      {confirmDeleteSeller && (
+        <ConfirmDialog
+          title="Remover Vendedora"
+          message={`Deseja remover permanentemente a vendedora "${confirmDeleteSeller.name}"? Esta ação não pode ser desfeita.`}
+          confirmLabel="Remover Vendedora"
+          onCancel={() => setConfirmDeleteSeller(null)}
+          onConfirm={executeDeleteSeller}
+        />
+      )}
     </div>
   );
 }
 
 /* ============================================================================
-   MODAL DE NOVO PEDIDO (USADO PELA DONA E PELA VENDEDORA)
+   MODAL DE NOVO PEDIDO COM DESCONTO (USADO PELA DONA E PELA VENDEDORA)
    ============================================================================ */
-function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
+function NewOrderModal({
+  currentUser,
+  salespersons = [],
+  products,
+  storeActions,
+  onClose,
+}) {
   const isOwner = currentUser.role === "dona";
   const [selectedSellerId, setSelectedSellerId] = useState(
     isOwner ? "owner" : currentUser.id,
@@ -2309,6 +2817,8 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
   const [clientName, setClientName] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("Pix");
   const [orderStatus, setOrderStatus] = useState("pago"); // 'pago' | 'não pago'
+  const [discountType, setDiscountType] = useState("fixed"); // 'fixed' | 'percent'
+  const [discountValue, setDiscountValue] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [cart, setCart] = useState([]);
   const [submitting, setSubmitting] = useState(false);
@@ -2369,14 +2879,30 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
     });
   };
 
-  const totalAmount = cart.reduce(
+  const subtotalAmount = cart.reduce(
     (acc, item) => acc + item.unitPrice * item.quantity,
     0,
   );
-  const totalProfit = cart.reduce(
+  const rawProfit = cart.reduce(
     (acc, item) => acc + (item.unitPrice - item.unitCost) * item.quantity,
     0,
   );
+
+  const parsedDiscountInput = Math.max(0, Number(discountValue) || 0);
+  const rawDiscountAmount =
+    discountType === "percent"
+      ? subtotalAmount * (Math.min(100, parsedDiscountInput) / 100)
+      : parsedDiscountInput;
+  const discountAmount = Math.min(
+    subtotalAmount,
+    Math.round(rawDiscountAmount * 100) / 100,
+  );
+
+  const totalAmount = Math.max(
+    0,
+    Math.round((subtotalAmount - discountAmount) * 100) / 100,
+  );
+  const totalProfit = Math.round((rawProfit - discountAmount) * 100) / 100;
 
   const handleFinalizeOrder = async () => {
     if (cart.length === 0) return;
@@ -2397,58 +2923,20 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
         }
       }
 
-      await runTransaction(db, async (transaction) => {
-        const uniqueProductIds = [...new Set(cart.map((i) => i.productId))];
-        const productMap = new Map();
-
-        for (const pid of uniqueProductIds) {
-          const pRef = doc(db, "products", pid);
-          const pSnap = await transaction.get(pRef);
-          if (!pSnap.exists()) {
-            throw new Error("Um dos produtos selecionados não foi encontrado.");
-          }
-          productMap.set(pid, { ref: pRef, data: pSnap.data() });
-        }
-
-        for (const item of cart) {
-          const entry = productMap.get(item.productId);
-          const variations = [...(entry.data.variations || [])];
-          const vIdx = variations.findIndex((v) => v.id === item.variationId);
-          if (vIdx === -1) {
-            throw new Error(`Tom "${item.variationName}" não encontrado.`);
-          }
-          if (Number(variations[vIdx].stock || 0) < item.quantity) {
-            throw new Error(
-              `Estoque insuficiente para ${item.productName} (${item.variationName}).`,
-            );
-          }
-          variations[vIdx] = {
-            ...variations[vIdx],
-            stock: Number(variations[vIdx].stock || 0) - item.quantity,
-          };
-          entry.data = { ...entry.data, variations };
-        }
-
-        for (const entry of productMap.values()) {
-          transaction.update(entry.ref, {
-            variations: entry.data.variations,
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        const newOrderRef = doc(collection(db, "orders"));
-        transaction.set(newOrderRef, {
-          sellerId,
-          sellerName,
-          sellerRole,
-          clientName: clientName.trim(),
-          paymentMethod,
-          items: cart.map(({ maxStock, ...rest }) => rest),
-          totalAmount,
-          totalProfit,
-          status: orderStatus,
-          createdAt: serverTimestamp(),
-        });
+      await storeActions.createOrderWithStockDeduction(cart, {
+        sellerId,
+        sellerName,
+        sellerRole,
+        clientName: clientName.trim(),
+        paymentMethod,
+        items: cart.map(({ maxStock, ...rest }) => rest),
+        subtotalAmount,
+        discountAmount,
+        discountType: discountAmount > 0 ? discountType : null,
+        discountInput: discountAmount > 0 ? parsedDiscountInput : 0,
+        totalAmount,
+        totalProfit,
+        status: orderStatus,
       });
 
       onClose();
@@ -2469,7 +2957,8 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
               Registrar Novo Pedido
             </h3>
             <p className="text-xs text-slate-500">
-              O estoque será descontado automaticamente ao finalizar.
+              O estoque será descontado automaticamente sem alterar o preço
+              cadastrado dos produtos.
             </p>
           </div>
           <button
@@ -2632,6 +3121,51 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
                 </div>
               </div>
 
+              {/* Desconto no Pedido (sem alterar o preço cadastrado do item) */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Desconto no Pedido (Opcional)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setDiscountType("fixed")}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                        discountType === "fixed"
+                          ? "bg-rose-600 text-white"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      R$
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDiscountType("percent")}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                        discountType === "percent"
+                          ? "bg-rose-600 text-white"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      %
+                    </button>
+                  </div>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max={discountType === "percent" ? "100" : undefined}
+                    value={discountValue}
+                    onChange={(e) => setDiscountValue(e.target.value)}
+                    placeholder={
+                      discountType === "fixed" ? "0,00" : "Ex: 10 (%)"
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+              </div>
+
               {/* Itens no Carrinho */}
               <div>
                 <p className="text-xs font-bold text-slate-800 mb-2">
@@ -2642,7 +3176,7 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
                     Clique nos tons ao lado para adicionar ao pedido.
                   </div>
                 ) : (
-                  <div className="space-y-2 max-h-44 overflow-y-auto">
+                  <div className="space-y-2 max-h-40 overflow-y-auto">
                     {cart.map((item, idx) => (
                       <div
                         key={`${item.productId}_${item.variationId}`}
@@ -2683,11 +3217,29 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
               </div>
             </div>
 
-            <div className="pt-3 border-t border-slate-200 space-y-3">
+            <div className="pt-3 border-t border-slate-200 space-y-2.5">
               {error && (
                 <p className="text-xs font-medium text-red-600 bg-red-50 p-2 rounded-lg">
                   {error}
                 </p>
+              )}
+
+              {discountAmount > 0 && (
+                <div className="space-y-1 text-xs">
+                  <div className="flex items-center justify-between text-slate-500">
+                    <span>Subtotal</span>
+                    <span>{formatCurrency(subtotalAmount)}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-emerald-700 font-semibold">
+                    <span>
+                      Desconto{" "}
+                      {discountType === "percent"
+                        ? `(${Math.min(100, parsedDiscountInput)}%)`
+                        : ""}
+                    </span>
+                    <span>-{formatCurrency(discountAmount)}</span>
+                  </div>
+                </div>
               )}
 
               <div className="flex items-center justify-between">
@@ -2718,7 +3270,13 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
 /* ============================================================================
    PAINEL DA VENDEDORA (FUNCIONÁRIA)
    ============================================================================ */
-function SalespersonPortal({ currentUser, products, orders, onLogout }) {
+function SalespersonPortal({
+  currentUser,
+  products,
+  orders,
+  storeActions,
+  onLogout,
+}) {
   const [activeTab, setActiveTab] = useState("catalog"); // 'catalog' | 'my-sales'
   const [searchTerm, setSearchTerm] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("Todas");
@@ -3028,6 +3586,7 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
                       ORDER_STATUS_OPTIONS.find(
                         (opt) => opt.id === normalizedStatus,
                       ) || ORDER_STATUS_OPTIONS[0];
+                    const discountVal = Number(o.discountAmount || 0);
 
                     return (
                       <div
@@ -3055,9 +3614,16 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
                               .join(", ")}
                           </p>
                         </div>
-                        <span className="text-sm font-extrabold text-slate-900">
-                          {formatCurrency(o.totalAmount)}
-                        </span>
+                        <div className="text-left sm:text-right">
+                          {discountVal > 0 && (
+                            <p className="text-[11px] font-semibold text-emerald-700">
+                              Desc.: -{formatCurrency(discountVal)}
+                            </p>
+                          )}
+                          <span className="text-sm font-extrabold text-slate-900">
+                            {formatCurrency(o.totalAmount)}
+                          </span>
+                        </div>
                       </div>
                     );
                   })}
@@ -3072,9 +3638,55 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
         <NewOrderModal
           currentUser={currentUser}
           products={products}
+          storeActions={storeActions}
           onClose={() => setIsOrderModalOpen(false)}
         />
       )}
+    </div>
+  );
+}
+
+/* ============================================================================
+   DIALOGO DE CONFIRMAÇÃO REUTILIZÁVEL (SUBSTITUI window.confirm)
+   ============================================================================ */
+function ConfirmDialog({
+  title,
+  message,
+  confirmLabel = "Confirmar",
+  onCancel,
+  onConfirm,
+}) {
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl max-w-sm w-full shadow-xl border border-slate-200 p-5 space-y-4">
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-xl bg-red-50 text-red-600 flex items-center justify-center shrink-0">
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div>
+            <h4 className="text-base font-bold text-slate-900">{title}</h4>
+            <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+              {message}
+            </p>
+          </div>
+        </div>
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold shadow-xs cursor-pointer"
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
