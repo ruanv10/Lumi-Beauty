@@ -84,6 +84,7 @@ const ORDER_STATUS_OPTIONS = [
 
 const normalizeOrderStatus = (status) => {
   if (!status || status === "concluido") return "pago";
+  if (status === "reembolsado") return "cancelado";
   return status;
 };
 
@@ -589,10 +590,13 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
     [users],
   );
 
-  // Quantidade de pedidos ativos no quadro (exclui "entregue")
+  // Quantidade de pedidos ativos no quadro (exclui "entregue" e "cancelado"/"reembolsado")
   const activeBoardOrdersCount = useMemo(
     () =>
-      orders.filter((o) => normalizeOrderStatus(o.status) !== "entregue").length,
+      orders.filter((o) => {
+        const status = normalizeOrderStatus(o.status);
+        return status !== "entregue" && status !== "cancelado";
+      }).length,
     [orders],
   );
 
@@ -609,7 +613,7 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
     return orders.filter((order) => {
-      if (order.status === "cancelado") return false;
+      if (normalizeOrderStatus(order.status) === "cancelado") return false;
       const d = parseDate(order.createdAt);
       if (period === "today") return d >= startOfToday;
       if (period === "week") return d >= startOfWeek;
@@ -644,7 +648,7 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
   // Tabela mensal de clientes atendidos por vendedora
   const monthlyPerformance = useMemo(() => {
     const monthOrders = orders.filter((o) => {
-      if (o.status === "cancelado") return false;
+      if (normalizeOrderStatus(o.status) === "cancelado") return false;
       const d = parseDate(o.createdAt);
       const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
       return key === selectedMonth;
@@ -1717,7 +1721,8 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
 
   // Listener de mudança de status do pedido
   const handleOrderStatusChange = async (order, nextStatus) => {
-    if (!order?.id || order.status === "cancelado") return;
+    const normalized = normalizeOrderStatus(order?.status);
+    if (!order?.id || normalized === "cancelado") return;
     setUpdatingStatusId(order.id);
     setStatusFeedback("");
 
@@ -1755,12 +1760,19 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
     return orders.filter((o) => {
       const normalizedStatus = normalizeOrderStatus(o.status);
 
-      // Pedidos "entregue" não aparecem no quadro principal;
-      // só são exibidos quando o filtro "entregue" estiver ativo.
+      // Pedidos "entregue" e "cancelado" (reembolsado) não aparecem no quadro principal;
+      // só são exibidos quando seus respectivos filtros estiverem selecionados.
       if (statusFilter === "entregue") {
         if (normalizedStatus !== "entregue") return false;
+      } else if (statusFilter === "cancelado") {
+        if (normalizedStatus !== "cancelado") return false;
       } else {
-        if (normalizedStatus === "entregue") return false;
+        if (
+          normalizedStatus === "entregue" ||
+          normalizedStatus === "cancelado"
+        ) {
+          return false;
+        }
         if (statusFilter !== "all" && normalizedStatus !== statusFilter) {
           return false;
         }
@@ -1778,22 +1790,26 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
   }, [orders, statusFilter, searchTerm]);
 
   const handleCancelOrder = async (order) => {
-    if (order.status === "cancelado") return;
+    if (normalizeOrderStatus(order.status) === "cancelado") return;
     if (
       !window.confirm(
-        "Cancelar este pedido? Os itens vendidos voltarão automaticamente para o estoque.",
+        "Cancelar/reembolsar este pedido? Os itens vendidos voltarão automaticamente para o estoque.",
       )
     ) {
       return;
     }
 
     setRefundingId(order.id);
+    setStatusFeedback("");
     try {
       await runTransaction(db, async (transaction) => {
         const orderRef = doc(db, "orders", order.id);
         const orderSnap = await transaction.get(orderRef);
-        if (!orderSnap.exists() || orderSnap.data().status === "cancelado") {
-          throw new Error("Pedido já cancelado.");
+        if (
+          !orderSnap.exists() ||
+          normalizeOrderStatus(orderSnap.data().status) === "cancelado"
+        ) {
+          throw new Error("Pedido já cancelado ou reembolsado.");
         }
 
         const uniqueProductIds = [
@@ -1836,6 +1852,12 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
           canceledAt: serverTimestamp(),
         });
       });
+
+      if (statusFilter !== "cancelado") {
+        setStatusFeedback(
+          `Pedido #${order.id.slice(-6).toUpperCase()} cancelado/reembolsado e movido para o filtro "Cancelados".`,
+        );
+      }
     } catch (err) {
       console.error("Erro ao cancelar pedido:", err);
       alert(err.message || "Erro ao estornar pedido.");
@@ -1926,14 +1948,16 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
           <p className="text-xs text-slate-500 mt-1">
             {statusFilter === "entregue"
               ? "Nenhum pedido foi marcado como entregue ainda."
-              : "As vendas ativas feitas pelas vendedoras ou por você aparecerão aqui automaticamente."}
+              : statusFilter === "cancelado"
+                ? "Nenhum pedido cancelado ou reembolsado encontrado."
+                : "As vendas ativas feitas pelas vendedoras ou por você aparecerão aqui automaticamente."}
           </p>
         </div>
       ) : (
         <div className="space-y-3">
           {filteredOrders.map((order) => {
-            const isCanceled = order.status === "cancelado";
             const currentStatus = normalizeOrderStatus(order.status);
+            const isCanceled = currentStatus === "cancelado";
             const statusMeta =
               ORDER_STATUS_OPTIONS.find((opt) => opt.id === currentStatus) ||
               ORDER_STATUS_OPTIONS[0];
@@ -1944,7 +1968,7 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
                 key={order.id}
                 className={`bg-white rounded-2xl border p-4 sm:p-5 transition ${
                   isCanceled
-                    ? "border-slate-200 opacity-70"
+                    ? "border-slate-200 opacity-75"
                     : "border-slate-200 shadow-xs"
                 }`}
               >
@@ -1974,7 +1998,9 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
 
                     {isCanceled ? (
                       <span className="text-xs font-bold px-2.5 py-1 rounded-lg bg-red-100 text-red-700">
-                        Cancelado
+                        {order.status === "reembolsado"
+                          ? "Reembolsado"
+                          : "Cancelado"}
                       </span>
                     ) : (
                       <>
@@ -2559,9 +2585,12 @@ function NewOrderModal({
           if (!existingOrderSnap.exists()) {
             throw new Error("O pedido em edição não foi encontrado.");
           }
-          if (existingOrderSnap.data().status === "cancelado") {
+          if (
+            normalizeOrderStatus(existingOrderSnap.data().status) ===
+            "cancelado"
+          ) {
             throw new Error(
-              "Não é possível editar um pedido que já foi cancelado.",
+              "Não é possível editar um pedido que já foi cancelado ou reembolsado.",
             );
           }
           originalItems = existingOrderSnap.data().items || [];
@@ -3048,7 +3077,9 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
 
   const myOrders = useMemo(() => {
     return orders.filter(
-      (o) => o.sellerId === currentUser.id && o.status !== "cancelado",
+      (o) =>
+        o.sellerId === currentUser.id &&
+        normalizeOrderStatus(o.status) !== "cancelado",
     );
   }, [orders, currentUser.id]);
 
