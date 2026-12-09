@@ -582,6 +582,7 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
   const [isOrderModalOpen, setIsOrderModalOpen] = useState(false);
+  const [editingOrder, setEditingOrder] = useState(null);
 
   const salespersons = useMemo(
     () => users.filter((u) => u.role === "vendedora"),
@@ -731,6 +732,16 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
     setIsProductModalOpen(true);
   };
 
+  const handleOpenNewOrder = () => {
+    setEditingOrder(null);
+    setIsOrderModalOpen(true);
+  };
+
+  const handleOpenEditOrder = (order) => {
+    setEditingOrder(order);
+    setIsOrderModalOpen(true);
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       {/* Cabeçalho */}
@@ -757,7 +768,7 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
 
           <div className="flex items-center gap-2 sm:gap-3">
             <button
-              onClick={() => setIsOrderModalOpen(true)}
+              onClick={handleOpenNewOrder}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-semibold shadow-sm transition cursor-pointer"
             >
               <Plus className="w-4 h-4" />
@@ -1078,7 +1089,8 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
         {activeTab === "orders" && (
           <OwnerOrdersTab
             orders={orders}
-            onOpenNewOrder={() => setIsOrderModalOpen(true)}
+            onOpenNewOrder={handleOpenNewOrder}
+            onEditOrder={handleOpenEditOrder}
           />
         )}
 
@@ -1095,13 +1107,17 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
         />
       )}
 
-      {/* Modal de Novo Pedido (Dona também pode adicionar pedidos) */}
+      {/* Modal de Novo / Edição de Pedido */}
       {isOrderModalOpen && (
         <NewOrderModal
           currentUser={currentUser}
           salespersons={salespersons}
           products={products}
-          onClose={() => setIsOrderModalOpen(false)}
+          editingOrder={editingOrder}
+          onClose={() => {
+            setIsOrderModalOpen(false);
+            setEditingOrder(null);
+          }}
         />
       )}
     </div>
@@ -1692,7 +1708,7 @@ function ProductFormModal({ product, onClose }) {
 /* ============================================================================
    ABA DE PEDIDOS (DONA)
    ============================================================================ */
-function OwnerOrdersTab({ orders, onOpenNewOrder }) {
+function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
   const [statusFilter, setStatusFilter] = useState("all"); // 'all' | 'pago' | 'não pago' | 'entregue' | 'cancelado'
   const [searchTerm, setSearchTerm] = useState("");
   const [refundingId, setRefundingId] = useState(null);
@@ -1836,8 +1852,8 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
             Histórico Geral de Pedidos
           </h2>
           <p className="text-xs text-slate-500">
-            Consulte todas as vendas registradas, altere o status ou adicione um
-            novo pedido.
+            Consulte todas as vendas registradas, altere o status, edite ou
+            adicione um novo pedido.
           </p>
         </div>
         <button
@@ -1981,6 +1997,15 @@ function OwnerOrdersTab({ orders, onOpenNewOrder }) {
                             </option>
                           ))}
                         </select>
+
+                        <button
+                          type="button"
+                          onClick={() => onEditOrder(order)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 transition cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Editar</span>
+                        </button>
 
                         <button
                           type="button"
@@ -2314,20 +2339,78 @@ function OwnerTeamTab({ currentUser, salespersons }) {
 }
 
 /* ============================================================================
-   MODAL DE NOVO PEDIDO (USADO PELA DONA E PELA VENDEDORA)
+   MODAL DE NOVO / EDIÇÃO DE PEDIDO (USADO PELA DONA E PELA VENDEDORA)
    ============================================================================ */
-function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
+function NewOrderModal({
+  currentUser,
+  salespersons = [],
+  products,
+  editingOrder = null,
+  onClose,
+}) {
   const isOwner = currentUser.role === "dona";
-  const [selectedSellerId, setSelectedSellerId] = useState(
-    isOwner ? "owner" : currentUser.id,
+  const isEditing = Boolean(editingOrder);
+
+  // Calcula o limite máximo disponível por item considerando as unidades já reservadas no pedido em edição
+  const getEffectiveMaxStock = (productId, variationId, fallbackStock = 0) => {
+    const product = products.find((p) => p.id === productId);
+    const variation = (product?.variations || []).find(
+      (v) => v.id === variationId,
+    );
+    const currentDbStock = variation
+      ? Number(variation.stock || 0)
+      : Number(fallbackStock || 0);
+    const originalReservedQty = (editingOrder?.items || [])
+      .filter(
+        (i) => i.productId === productId && i.variationId === variationId,
+      )
+      .reduce((acc, i) => acc + Number(i.quantity || 0), 0);
+    return currentDbStock + originalReservedQty;
+  };
+
+  const [selectedSellerId, setSelectedSellerId] = useState(() => {
+    if (!isOwner) return currentUser.id;
+    if (!editingOrder) return "owner";
+    return editingOrder.sellerRole === "dona"
+      ? "owner"
+      : editingOrder.sellerId || "owner";
+  });
+  const [clientName, setClientName] = useState(editingOrder?.clientName || "");
+  const [paymentMethod, setPaymentMethod] = useState(
+    editingOrder?.paymentMethod || "Pix",
   );
-  const [clientName, setClientName] = useState("");
-  const [paymentMethod, setPaymentMethod] = useState("Pix");
-  const [orderStatus, setOrderStatus] = useState("pago"); // 'pago' | 'não pago'
-  const [discountType, setDiscountType] = useState("fixed"); // 'fixed' | 'percent'
-  const [discountValue, setDiscountValue] = useState("");
+  const [orderStatus, setOrderStatus] = useState(() =>
+    editingOrder ? normalizeOrderStatus(editingOrder.status) : "pago",
+  );
+  const [discountType, setDiscountType] = useState(
+    editingOrder?.discountType || "fixed",
+  );
+  const [discountValue, setDiscountValue] = useState(() => {
+    const amt = Number(editingOrder?.discountAmount || 0);
+    if (amt <= 0) return "";
+    if (
+      editingOrder?.discountType === "percent" &&
+      Number(editingOrder?.discountInput) > 0
+    ) {
+      return String(editingOrder.discountInput);
+    }
+    return String(amt);
+  });
   const [searchTerm, setSearchTerm] = useState("");
-  const [cart, setCart] = useState([]);
+  const [cart, setCart] = useState(() => {
+    if (!editingOrder?.items) return [];
+    return editingOrder.items.map((item) => ({
+      ...item,
+      unitPrice: Number(item.unitPrice || 0),
+      unitCost: Number(item.unitCost || 0),
+      quantity: Number(item.quantity || 1),
+      maxStock: getEffectiveMaxStock(
+        item.productId,
+        item.variationId,
+        item.quantity,
+      ),
+    }));
+  });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -2343,7 +2426,11 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
   }, [products, searchTerm]);
 
   const handleAddToCart = (product, variation) => {
-    const maxStock = Number(variation.stock || 0);
+    const maxStock = getEffectiveMaxStock(
+      product.id,
+      variation.id,
+      variation.stock,
+    );
     if (maxStock <= 0) return;
 
     setCart((prev) => {
@@ -2354,7 +2441,11 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
         const nextQty = prev[existingIdx].quantity + 1;
         if (nextQty > maxStock) return prev;
         const copy = [...prev];
-        copy[existingIdx] = { ...copy[existingIdx], quantity: nextQty };
+        copy[existingIdx] = {
+          ...copy[existingIdx],
+          maxStock,
+          quantity: nextQty,
+        };
         return copy;
       }
       return [
@@ -2376,11 +2467,17 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
   const handleUpdateQty = (index, delta) => {
     setCart((prev) => {
       const copy = [...prev];
-      const next = copy[index].quantity + delta;
+      const item = copy[index];
+      const effectiveMax = getEffectiveMaxStock(
+        item.productId,
+        item.variationId,
+        item.maxStock,
+      );
+      const next = item.quantity + delta;
       if (next <= 0) {
         copy.splice(index, 1);
-      } else if (next <= copy[index].maxStock) {
-        copy[index] = { ...copy[index], quantity: next };
+      } else if (next <= effectiveMax) {
+        copy[index] = { ...item, maxStock: effectiveMax, quantity: next };
       }
       return copy;
     });
@@ -2421,30 +2518,96 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
       let sellerName = currentUser.name;
       let sellerRole = currentUser.role;
 
-      if (isOwner && selectedSellerId !== "owner") {
-        const chosen = salespersons.find((s) => s.id === selectedSellerId);
-        if (chosen) {
-          sellerId = chosen.id;
-          sellerName = chosen.name;
-          sellerRole = "vendedora";
+      if (isOwner) {
+        if (selectedSellerId === "owner") {
+          sellerId =
+            editingOrder?.sellerRole === "dona"
+              ? editingOrder.sellerId
+              : currentUser.id;
+          sellerName =
+            editingOrder?.sellerRole === "dona"
+              ? editingOrder.sellerName
+              : currentUser.name;
+          sellerRole = "dona";
+        } else {
+          const chosen = salespersons.find((s) => s.id === selectedSellerId);
+          if (chosen) {
+            sellerId = chosen.id;
+            sellerName = chosen.name;
+            sellerRole = "vendedora";
+          } else if (
+            editingOrder &&
+            editingOrder.sellerId === selectedSellerId
+          ) {
+            sellerId = editingOrder.sellerId;
+            sellerName = editingOrder.sellerName;
+            sellerRole = editingOrder.sellerRole || "vendedora";
+          }
         }
+      } else if (editingOrder) {
+        sellerId = editingOrder.sellerId;
+        sellerName = editingOrder.sellerName;
+        sellerRole = editingOrder.sellerRole;
       }
 
       await runTransaction(db, async (transaction) => {
-        const uniqueProductIds = [...new Set(cart.map((i) => i.productId))];
+        let originalItems = [];
+
+        if (isEditing) {
+          const existingOrderRef = doc(db, "orders", editingOrder.id);
+          const existingOrderSnap = await transaction.get(existingOrderRef);
+          if (!existingOrderSnap.exists()) {
+            throw new Error("O pedido em edição não foi encontrado.");
+          }
+          if (existingOrderSnap.data().status === "cancelado") {
+            throw new Error(
+              "Não é possível editar um pedido que já foi cancelado.",
+            );
+          }
+          originalItems = existingOrderSnap.data().items || [];
+        }
+
+        const uniqueProductIds = [
+          ...new Set([
+            ...originalItems.map((i) => i.productId),
+            ...cart.map((i) => i.productId),
+          ]),
+        ];
         const productMap = new Map();
 
         for (const pid of uniqueProductIds) {
           const pRef = doc(db, "products", pid);
           const pSnap = await transaction.get(pRef);
-          if (!pSnap.exists()) {
+          if (pSnap.exists()) {
+            productMap.set(pid, { ref: pRef, data: pSnap.data() });
+          } else if (cart.some((c) => c.productId === pid)) {
             throw new Error("Um dos produtos selecionados não foi encontrado.");
           }
-          productMap.set(pid, { ref: pRef, data: pSnap.data() });
         }
 
+        // 1. Devolve ao estoque os itens antigos (caso seja edição)
+        for (const oldItem of originalItems) {
+          const entry = productMap.get(oldItem.productId);
+          if (!entry) continue;
+          const variations = [...(entry.data.variations || [])];
+          const vIdx = variations.findIndex((v) => v.id === oldItem.variationId);
+          if (vIdx !== -1) {
+            variations[vIdx] = {
+              ...variations[vIdx],
+              stock:
+                Number(variations[vIdx].stock || 0) +
+                Number(oldItem.quantity || 0),
+            };
+            entry.data = { ...entry.data, variations };
+          }
+        }
+
+        // 2. Valida e desconta do estoque os itens atuais do carrinho
         for (const item of cart) {
           const entry = productMap.get(item.productId);
+          if (!entry) {
+            throw new Error(`Produto "${item.productName}" não encontrado.`);
+          }
           const variations = [...(entry.data.variations || [])];
           const vIdx = variations.findIndex((v) => v.id === item.variationId);
           if (vIdx === -1) {
@@ -2470,8 +2633,7 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
           });
         }
 
-        const newOrderRef = doc(collection(db, "orders"));
-        transaction.set(newOrderRef, {
+        const orderPayload = {
           sellerId,
           sellerName,
           sellerRole,
@@ -2485,18 +2647,48 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
           totalAmount,
           totalProfit,
           status: orderStatus,
-          createdAt: serverTimestamp(),
-        });
+        };
+
+        if (isEditing) {
+          const orderRef = doc(db, "orders", editingOrder.id);
+          if (
+            orderStatus === "entregue" &&
+            normalizeOrderStatus(editingOrder.status) !== "entregue"
+          ) {
+            orderPayload.deliveredAt = serverTimestamp();
+          }
+          transaction.update(orderRef, {
+            ...orderPayload,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const newOrderRef = doc(collection(db, "orders"));
+          transaction.set(newOrderRef, {
+            ...orderPayload,
+            createdAt: serverTimestamp(),
+          });
+        }
       });
 
       onClose();
     } catch (err) {
-      console.error("Erro ao registrar pedido:", err);
-      setError(err.message || "Não foi possível concluir o pedido.");
+      console.error("Erro ao salvar pedido:", err);
+      setError(err.message || "Não foi possível salvar o pedido.");
     } finally {
       setSubmitting(false);
     }
   };
+
+  const statusButtons = isEditing
+    ? [
+        { id: "pago", label: "Pago" },
+        { id: "não pago", label: "Não pago" },
+        { id: "entregue", label: "Entregue" },
+      ]
+    : [
+        { id: "pago", label: "Pago" },
+        { id: "não pago", label: "Não pago" },
+      ];
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
@@ -2504,10 +2696,14 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
         <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
           <div>
             <h3 className="text-lg font-bold text-slate-900">
-              Registrar Novo Pedido
+              {isEditing
+                ? `Editar Pedido #${editingOrder.id.slice(-6).toUpperCase()}`
+                : "Registrar Novo Pedido"}
             </h3>
             <p className="text-xs text-slate-500">
-              O estoque será descontado automaticamente ao finalizar.
+              {isEditing
+                ? "Altere itens, quantidades, desconto ou dados; o estoque será recalculado automaticamente."
+                : "O estoque será descontado automaticamente ao finalizar."}
             </p>
           </div>
           <button
@@ -2559,20 +2755,24 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
 
                     <div className="flex flex-wrap gap-1.5">
                       {(product.variations || []).map((v) => {
-                        const stock = Number(v.stock || 0);
+                        const effectiveStock = getEffectiveMaxStock(
+                          product.id,
+                          v.id,
+                          v.stock,
+                        );
                         return (
                           <button
                             key={v.id}
                             type="button"
-                            disabled={stock <= 0}
+                            disabled={effectiveStock <= 0}
                             onClick={() => handleAddToCart(product, v)}
                             className={`px-2.5 py-1.5 rounded-xl text-xs font-medium border transition cursor-pointer ${
-                              stock > 0
+                              effectiveStock > 0
                                 ? "bg-white border-slate-200 hover:border-rose-400 hover:bg-rose-50 text-slate-800"
                                 : "bg-slate-100 border-slate-100 text-slate-400 cursor-not-allowed line-through"
                             }`}
                           >
-                            {v.name} ({stock})
+                            {v.name} ({effectiveStock})
                           </button>
                         );
                       })}
@@ -2600,7 +2800,10 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
                       Venda Direta ({currentUser.name} - Dona)
                     </option>
                     {salespersons
-                      .filter((s) => s.active !== false)
+                      .filter(
+                        (s) =>
+                          s.active !== false || s.id === editingOrder?.sellerId,
+                      )
                       .map((s) => (
                         <option key={s.id} value={s.id}>
                           Vendedora: {s.name}
@@ -2647,18 +2850,17 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Status do Pagamento
+                  {isEditing ? "Status do Pedido" : "Status do Pagamento"}
                 </label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {[
-                    { id: "pago", label: "Pago" },
-                    { id: "não pago", label: "Não pago" },
-                  ].map((st) => (
+                <div
+                  className={`grid ${isEditing ? "grid-cols-3" : "grid-cols-2"} gap-1.5`}
+                >
+                  {statusButtons.map((st) => (
                     <button
                       key={st.id}
                       type="button"
                       onClick={() => setOrderStatus(st.id)}
-                      className={`py-2 px-2.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                      className={`py-2 px-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
                         orderStatus === st.id
                           ? "bg-slate-900 text-white border-slate-900"
                           : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
@@ -2806,7 +3008,11 @@ function NewOrderModal({ currentUser, salespersons = [], products, onClose }) {
                 onClick={handleFinalizeOrder}
                 className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-sm transition disabled:opacity-50 cursor-pointer"
               >
-                {submitting ? "Finalizando..." : "Confirmar Pedido"}
+                {submitting
+                  ? "Salvando..."
+                  : isEditing
+                    ? "Salvar Alterações"
+                    : "Confirmar Pedido"}
               </button>
             </div>
           </div>
@@ -2824,6 +3030,7 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
   const [searchTerm, setSearchTerm] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("Todas");
   const [isOrderModalOpen, setIsOrderModalOpen] = useState(false);
+  const [editingOrder, setEditingOrder] = useState(null);
 
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
@@ -2867,6 +3074,16 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
     return { todayClients, monthClients, monthRevenue };
   }, [myOrders]);
 
+  const handleOpenNewSale = () => {
+    setEditingOrder(null);
+    setIsOrderModalOpen(true);
+  };
+
+  const handleOpenEditSale = (order) => {
+    setEditingOrder(order);
+    setIsOrderModalOpen(true);
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       {/* Cabeçalho */}
@@ -2893,7 +3110,7 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
 
           <div className="flex items-center gap-2 sm:gap-3">
             <button
-              onClick={() => setIsOrderModalOpen(true)}
+              onClick={handleOpenNewSale}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-semibold shadow-sm transition cursor-pointer"
             >
               <ShoppingBag className="w-4 h-4" />
@@ -3069,7 +3286,7 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
                         <button
                           type="button"
                           disabled={totalStock === 0}
-                          onClick={() => setIsOrderModalOpen(true)}
+                          onClick={handleOpenNewSale}
                           className="w-full py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition disabled:bg-slate-200 disabled:text-slate-400 cursor-pointer"
                         >
                           {totalStock === 0 ? "Sem Estoque" : "Registrar Venda"}
@@ -3157,15 +3374,25 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
                               .join(", ")}
                           </p>
                         </div>
-                        <div className="text-left sm:text-right">
-                          {discountVal > 0 && (
-                            <p className="text-[11px] font-semibold text-emerald-700">
-                              Desc.: -{formatCurrency(discountVal)}
-                            </p>
-                          )}
-                          <span className="text-sm font-extrabold text-slate-900">
-                            {formatCurrency(o.totalAmount)}
-                          </span>
+                        <div className="flex items-center gap-3 self-start sm:self-auto">
+                          <div className="text-left sm:text-right">
+                            {discountVal > 0 && (
+                              <p className="text-[11px] font-semibold text-emerald-700">
+                                Desc.: -{formatCurrency(discountVal)}
+                              </p>
+                            )}
+                            <span className="text-sm font-extrabold text-slate-900">
+                              {formatCurrency(o.totalAmount)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditSale(o)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 transition cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Editar</span>
+                          </button>
                         </div>
                       </div>
                     );
@@ -3181,7 +3408,11 @@ function SalespersonPortal({ currentUser, products, orders, onLogout }) {
         <NewOrderModal
           currentUser={currentUser}
           products={products}
-          onClose={() => setIsOrderModalOpen(false)}
+          editingOrder={editingOrder}
+          onClose={() => {
+            setIsOrderModalOpen(false);
+            setEditingOrder(null);
+          }}
         />
       )}
     </div>
