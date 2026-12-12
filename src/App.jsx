@@ -52,6 +52,7 @@ const CATEGORIES = [
   "Blush, Iluminador & Pó",
   "Skincare",
   "Acessórios & Pincéis",
+  "Diversos",
 ];
 
 const PAYMENT_METHODS = [
@@ -191,7 +192,12 @@ export default function App() {
         list.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
         setProducts(list);
       },
-      (err) => console.error("Erro ao ler produtos:", err),
+      (err) => {
+        console.error("Erro ao ler produtos:", err);
+        setFirebaseError(
+          "Erro de permissão ao ler produtos. Verifique se as regras do Firestore expiraram.",
+        );
+      },
     );
 
     const unsubOrders = onSnapshot(
@@ -1135,6 +1141,9 @@ function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
   const [searchTerm, setSearchTerm] = useState("");
   const [filterType, setFilterType] = useState("all"); // 'all' | 'low' | 'out' | 'expiring'
 
+  // Contabiliza todos os produtos cadastrados (incluindo zerados e com estoque baixo)
+  const totalRegisteredProducts = products.length;
+
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
       const q = searchTerm.toLowerCase();
@@ -1189,12 +1198,21 @@ function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-bold text-slate-900">
-            Catálogo & Controle de Estoque
-          </h2>
-          <p className="text-xs text-slate-500">
-            Adicione novos produtos, edite preços e ajuste o estoque por
-            tom/variação.
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-xl font-bold text-slate-900">
+              Catálogo & Controle de Estoque
+            </h2>
+            <span className="px-2.5 py-0.5 text-xs font-bold rounded-full bg-rose-100 text-rose-700">
+              {totalRegisteredProducts}{" "}
+              {totalRegisteredProducts === 1
+                ? "produto cadastrado"
+                : "produtos cadastrados"}
+            </span>
+          </div>
+          <p className="text-xs text-slate-500 mt-0.5">
+            {filterType !== "all" || searchTerm.trim()
+              ? `Exibindo ${filteredProducts.length} de ${totalRegisteredProducts} produtos cadastrados.`
+              : "Adicione novos produtos, edite preços e ajuste o estoque por tom/variação."}
           </p>
         </div>
         <button
@@ -1495,7 +1513,9 @@ function ProductFormModal({ product, onClose }) {
       onClose();
     } catch (err) {
       console.error("Erro ao salvar produto:", err);
-      alert("Não foi possível salvar o produto.");
+      alert(
+        `Não foi possível salvar o produto: ${err.message || "verifique as permissões do Firestore."}`,
+      );
     } finally {
       setSaving(false);
     }
