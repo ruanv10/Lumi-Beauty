@@ -52,6 +52,7 @@ const CATEGORIES = [
   "Blush, Iluminador & Pó",
   "Skincare",
   "Acessórios & Pincéis",
+  "Diversos",
 ];
 
 const PAYMENT_METHODS = [
