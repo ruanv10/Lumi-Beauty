@@ -52,7 +52,6 @@ const CATEGORIES = [
   "Blush, Iluminador & Pó",
   "Skincare",
   "Acessórios & Pincéis",
-  "Diversos",
 ];
 
 const PAYMENT_METHODS = [
@@ -127,6 +126,27 @@ const isExpiringSoon = (expiryDateStr) => {
   const now = new Date();
   const diffDays = (expiry - now) / (1000 * 60 * 60 * 24);
   return diffDays <= 30;
+};
+
+// Verifica exclusivamente se o produto possui estoque zerado ou baixo estoque (<= 3 un.)
+const getProductStockStatus = (product) => {
+  const variations = Array.isArray(product?.variations) ? product.variations : [];
+  const totalStock = variations.reduce(
+    (acc, v) => acc + Number(v.stock || 0),
+    0,
+  );
+  const isZeroStock =
+    totalStock === 0 || variations.some((v) => Number(v.stock || 0) === 0);
+  const isLowStock = variations.some(
+    (v) => Number(v.stock || 0) > 0 && Number(v.stock || 0) <= 3,
+  );
+
+  return {
+    totalStock,
+    isZeroStock,
+    isLowStock,
+    hasStockAlert: isZeroStock || isLowStock,
+  };
 };
 
 export default function App() {
@@ -583,6 +603,7 @@ function AuthScreen({ users, onLogin }) {
    ============================================================================ */
 function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
   const [activeTab, setActiveTab] = useState("dashboard"); // 'dashboard' | 'products' | 'orders' | 'team'
+  const [productInitialFilter, setProductInitialFilter] = useState("all");
   const [period, setPeriod] = useState("month"); // 'today' | 'week' | 'month' | 'all'
   const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthKey());
 
@@ -720,16 +741,12 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
     );
   }, [orders, salespersons, selectedMonth, currentUser]);
 
-  // Alertas de estoque e validade
-  const alertsCount = useMemo(() => {
-    let count = 0;
-    products.forEach((p) => {
-      const lowVariation = (p.variations || []).some(
-        (v) => Number(v.stock) <= 3,
-      );
-      if (lowVariation || isExpiringSoon(p.expiryDate)) count += 1;
-    });
-    return count;
+  // Total geral de produtos cadastrados (independente de baixo estoque ou zerado)
+  const totalRegisteredProductsCount = products.length;
+
+  // Contagem EXCLUSIVA de alertas de estoque (apenas itens zerados ou com baixo estoque)
+  const stockAlertsCount = useMemo(() => {
+    return products.filter((p) => getProductStockStatus(p).hasStockAlert).length;
   }, [products]);
 
   const handleOpenNewProduct = () => {
@@ -803,7 +820,7 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
               id: "products",
               label: "Produtos & Estoque",
               icon: Package,
-              badge: alertsCount > 0 ? alertsCount : null,
+              badge: totalRegisteredProductsCount,
             },
             {
               id: "orders",
@@ -823,7 +840,12 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
             return (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  if (tab.id === "products") {
+                    setProductInitialFilter("all");
+                  }
+                  setActiveTab(tab.id);
+                }}
                 className={`flex items-center gap-2 px-4 py-3 text-sm font-semibold border-b-2 whitespace-nowrap transition cursor-pointer ${
                   active
                     ? "border-rose-600 text-rose-600"
@@ -949,13 +971,16 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
                   </div>
                 </div>
                 <p className="text-2xl font-extrabold text-slate-900">
-                  {alertsCount}
+                  {stockAlertsCount}
                 </p>
                 <button
-                  onClick={() => setActiveTab("products")}
+                  onClick={() => {
+                    setProductInitialFilter("alerts");
+                    setActiveTab("products");
+                  }}
                   className="text-xs font-semibold text-rose-600 hover:underline mt-1 cursor-pointer"
                 >
-                  Ver itens críticos →
+                  Ver zerados / baixo estoque →
                 </button>
               </div>
             </div>
@@ -1091,6 +1116,7 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
         {activeTab === "products" && (
           <OwnerProductsTab
             products={products}
+            initialFilter={productInitialFilter}
             onNewProduct={handleOpenNewProduct}
             onEditProduct={handleOpenEditProduct}
           />
@@ -1137,12 +1163,45 @@ function OwnerPortal({ currentUser, users, products, orders, onLogout }) {
 /* ============================================================================
    ABA DE PRODUTOS E ESTOQUE (DONA)
    ============================================================================ */
-function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
+function OwnerProductsTab({
+  products,
+  initialFilter = "all",
+  onNewProduct,
+  onEditProduct,
+}) {
   const [searchTerm, setSearchTerm] = useState("");
-  const [filterType, setFilterType] = useState("all"); // 'all' | 'low' | 'out' | 'expiring'
+  const [filterType, setFilterType] = useState(initialFilter); // 'all' | 'alerts' | 'low' | 'out' | 'expiring'
 
-  // Contabiliza todos os produtos cadastrados (incluindo zerados e com estoque baixo)
-  const totalRegisteredProducts = products.length;
+  useEffect(() => {
+    setFilterType(initialFilter || "all");
+  }, [initialFilter]);
+
+  // Contagens separadas:
+  // 1) Total de produtos cadastrados (TODOS os itens, independente de baixo estoque ou zerado)
+  // 2) Alertas de estoque (APENAS zerados ou baixo estoque)
+  const productCounts = useMemo(() => {
+    let lowCount = 0;
+    let outCount = 0;
+    let alertsCount = 0;
+    let expiringCount = 0;
+
+    products.forEach((p) => {
+      const { isZeroStock, isLowStock, hasStockAlert } =
+        getProductStockStatus(p);
+      if (isLowStock) lowCount += 1;
+      if (isZeroStock) outCount += 1;
+      if (hasStockAlert) alertsCount += 1;
+      if (isExpiringSoon(p.expiryDate)) expiringCount += 1;
+    });
+
+    return {
+      total: products.length,
+      low: lowCount,
+      out: outCount,
+      alerts: alertsCount,
+      expiring: expiringCount,
+    };
+  }, [products]);
 
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
@@ -1156,16 +1215,12 @@ function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
 
       if (!matchesSearch) return false;
 
-      const totalStock = (p.variations || []).reduce(
-        (acc, v) => acc + Number(v.stock || 0),
-        0,
-      );
-      const hasLow = (p.variations || []).some(
-        (v) => Number(v.stock || 0) > 0 && Number(v.stock || 0) <= 3,
-      );
+      const { isZeroStock, isLowStock, hasStockAlert } =
+        getProductStockStatus(p);
 
-      if (filterType === "low") return hasLow;
-      if (filterType === "out") return totalStock === 0;
+      if (filterType === "alerts") return hasStockAlert;
+      if (filterType === "low") return isLowStock;
+      if (filterType === "out") return isZeroStock;
       if (filterType === "expiring") return isExpiringSoon(p.expiryDate);
       return true;
     });
@@ -1203,16 +1258,16 @@ function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
               Catálogo & Controle de Estoque
             </h2>
             <span className="px-2.5 py-0.5 text-xs font-bold rounded-full bg-rose-100 text-rose-700">
-              {totalRegisteredProducts}{" "}
-              {totalRegisteredProducts === 1
+              {productCounts.total}{" "}
+              {productCounts.total === 1
                 ? "produto cadastrado"
                 : "produtos cadastrados"}
             </span>
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
             {filterType !== "all" || searchTerm.trim()
-              ? `Exibindo ${filteredProducts.length} de ${totalRegisteredProducts} produtos cadastrados.`
-              : "Adicione novos produtos, edite preços e ajuste o estoque por tom/variação."}
+              ? `Exibindo ${filteredProducts.length} de ${productCounts.total} produtos cadastrados.`
+              : "Contabiliza todos os produtos cadastrados (incluindo itens zerados e com baixo estoque)."}
           </p>
         </div>
         <button
@@ -1238,10 +1293,17 @@ function OwnerProductsTab({ products, onNewProduct, onEditProduct }) {
         </div>
         <div className="flex flex-wrap gap-1.5">
           {[
-            { id: "all", label: "Todos" },
-            { id: "low", label: "Estoque Baixo" },
-            { id: "out", label: "Esgotados" },
-            { id: "expiring", label: "Próx. Validade" },
+            { id: "all", label: `Todos (${productCounts.total})` },
+            {
+              id: "alerts",
+              label: `Alertas de Estoque (${productCounts.alerts})`,
+            },
+            { id: "low", label: `Estoque Baixo (${productCounts.low})` },
+            { id: "out", label: `Zerados (${productCounts.out})` },
+            {
+              id: "expiring",
+              label: `Próx. Validade (${productCounts.expiring})`,
+            },
           ].map((f) => (
             <button
               key={f.id}
