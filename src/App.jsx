@@ -52,7 +52,6 @@ const CATEGORIES = [
   "Blush, Iluminador & Pó",
   "Skincare",
   "Acessórios & Pincéis",
-  "Diversos",
 ];
 
 const PAYMENT_METHODS = [
@@ -84,9 +83,11 @@ const ORDER_STATUS_OPTIONS = [
 ];
 
 const normalizeOrderStatus = (status) => {
-  if (!status || status === "concluido") return "pago";
-  if (status === "reembolsado") return "cancelado";
-  return status;
+  if (!status) return "pago";
+  const cleaned = String(status).trim().toLowerCase();
+  if (!cleaned || cleaned === "concluido") return "pago";
+  if (cleaned === "reembolsado") return "cancelado";
+  return cleaned;
 };
 
 const formatCurrency = (value) => {
@@ -1820,9 +1821,11 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
 
       await updateDoc(doc(db, "orders", order.id), updatePayload);
 
-      if (nextStatus === "entregue" && statusFilter !== "entregue") {
+      if (nextStatus === "entregue") {
         setStatusFeedback(
-          `Pedido #${order.id.slice(-6).toUpperCase()} marcado como entregue e movido para o filtro "Entregue".`,
+          statusFilter !== "all" && statusFilter !== "entregue"
+            ? `Pedido #${order.id.slice(-6).toUpperCase()} marcado como entregue e movido para o filtro "Entregue".`
+            : `Pedido #${order.id.slice(-6).toUpperCase()} marcado como entregue.`,
         );
       }
     } catch (err) {
@@ -1839,29 +1842,40 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
     return () => clearTimeout(timer);
   }, [statusFeedback]);
 
+  // Contagem de pedidos por status ("all" inclui literalmente todos os pedidos)
+  const orderCounts = useMemo(() => {
+    let pago = 0;
+    let naoPago = 0;
+    let entregue = 0;
+    let cancelado = 0;
+
+    orders.forEach((o) => {
+      const normalizedStatus = normalizeOrderStatus(o.status);
+      if (normalizedStatus === "pago") pago += 1;
+      else if (normalizedStatus === "não pago") naoPago += 1;
+      else if (normalizedStatus === "entregue") entregue += 1;
+      else if (normalizedStatus === "cancelado") cancelado += 1;
+    });
+
+    return {
+      all: orders.length,
+      pago,
+      naoPago,
+      entregue,
+      cancelado,
+    };
+  }, [orders]);
+
   const filteredOrders = useMemo(() => {
     return orders.filter((o) => {
       const normalizedStatus = normalizeOrderStatus(o.status);
 
-      // Pedidos "entregue" e "cancelado" (reembolsado) não aparecem no quadro principal;
-      // só são exibidos quando seus respectivos filtros estiverem selecionados.
-      if (statusFilter === "entregue") {
-        if (normalizedStatus !== "entregue") return false;
-      } else if (statusFilter === "cancelado") {
-        if (normalizedStatus !== "cancelado") return false;
-      } else {
-        if (
-          normalizedStatus === "entregue" ||
-          normalizedStatus === "cancelado"
-        ) {
-          return false;
-        }
-        if (statusFilter !== "all" && normalizedStatus !== statusFilter) {
-          return false;
-        }
+      // No filtro "all", exibe literalmente todos os pedidos independente do status
+      if (statusFilter !== "all" && normalizedStatus !== statusFilter) {
+        return false;
       }
 
-      const q = searchTerm.toLowerCase();
+      const q = searchTerm.trim().toLowerCase();
       if (!q) return true;
       return (
         o.sellerName?.toLowerCase().includes(q) ||
@@ -1936,11 +1950,11 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
         });
       });
 
-      if (statusFilter !== "cancelado") {
-        setStatusFeedback(
-          `Pedido #${order.id.slice(-6).toUpperCase()} cancelado/reembolsado e movido para o filtro "Cancelados".`,
-        );
-      }
+      setStatusFeedback(
+        statusFilter !== "all" && statusFilter !== "cancelado"
+          ? `Pedido #${order.id.slice(-6).toUpperCase()} cancelado/reembolsado e movido para o filtro "Cancelados".`
+          : `Pedido #${order.id.slice(-6).toUpperCase()} cancelado/reembolsado e estoque estornado.`,
+      );
     } catch (err) {
       console.error("Erro ao cancelar pedido:", err);
       alert(err.message || "Erro ao estornar pedido.");
@@ -2000,11 +2014,14 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
         </div>
         <div className="flex flex-wrap gap-1.5">
           {[
-            { id: "all", label: "Todos" },
-            { id: "pago", label: "Pago" },
-            { id: "não pago", label: "Não pago" },
-            { id: "entregue", label: "Entregue" },
-            { id: "cancelado", label: "Cancelados" },
+            { id: "all", label: `Todos (${orderCounts.all})` },
+            { id: "pago", label: `Pago (${orderCounts.pago})` },
+            { id: "não pago", label: `Não pago (${orderCounts.naoPago})` },
+            { id: "entregue", label: `Entregue (${orderCounts.entregue})` },
+            {
+              id: "cancelado",
+              label: `Cancelados (${orderCounts.cancelado})`,
+            },
           ].map((s) => (
             <button
               key={s.id}
@@ -2033,7 +2050,7 @@ function OwnerOrdersTab({ orders, onOpenNewOrder, onEditOrder }) {
               ? "Nenhum pedido foi marcado como entregue ainda."
               : statusFilter === "cancelado"
                 ? "Nenhum pedido cancelado ou reembolsado encontrado."
-                : "As vendas ativas feitas pelas vendedoras ou por você aparecerão aqui automaticamente."}
+                : "As vendas feitas pelas vendedoras ou por você aparecerão aqui automaticamente."}
           </p>
         </div>
       ) : (
